@@ -690,3 +690,81 @@ def test_unrolled_automaton():
     for n in range(1, 8):
         layers = dfa.unrolled(n)
         assert all(accepts(layers, w) == dfa.accepts(w) for w in itertools.product("ab", repeat=n))
+
+
+# ---------------------------------------------------------------------------
+# Words of length up to n (padding)
+# ---------------------------------------------------------------------------
+
+UP_TO = {
+    "past only": ("ab", '''
+prev_a = last((Qa[j] for j in before(i)), default=False)
+x = last((prev_a[j] for j in before(i) if Qb[j]), default=False)
+return x
+'''),
+    ## future masks see the pads unless they are masked out
+    "future masks": ("ab", '''
+later_b = first((True for j in after(i) if Qb[j]), default=False)
+none_after = last((False for j in onwards(i) if Qa[j] and not later_b[j]), default=True)
+y = (Qa[i] and not later_b[i]) or none_after[i]
+return y
+'''),
+    "everywhere": ("abc", '''
+some_c = last((True for j in everywhere(i) if Qc[j]), default=False)
+y = Qa[i] and not some_c[i]
+return y
+'''),
+}
+
+
+def up_to(name, **settings):
+    alphabet, body = UP_TO[name]
+    source = "def prog(i):\n" + "\n".join("    " + line for line in body.strip().splitlines())
+    return Parser(language="brasp", alphabet=alphabet, **settings).parse(source)
+
+
+def accepted_up_to(prog, n):
+    """The words of length 1 to n that the program accepts, by running it on each."""
+    return {w for m in range(1, n + 1) for w in map("".join, itertools.product(prog.language.alphabet, repeat=m))
+            if prog.execute(w)[m]}
+
+
+@pytest.mark.parametrize("settings", SETTINGS + [dict(compilation="automaton")])
+@pytest.mark.parametrize("name", UP_TO)
+def test_up_to(name, settings):
+    if settings.get("compilation") == "automaton" and name != "past only":
+        pytest.skip("the automaton construction needs masks that look at the past")
+    n = 5
+    prog = up_to(name, length=n, up_to=True, **settings)
+    expected = accepted_up_to(prog, n)
+    total = sum(len(prog.language.alphabet) ** m for m in range(1, n + 1))
+    assert prog.inference(mode="Count").inference.item() == len(expected)
+    assert prog.inference(mode="Prob").inference.item() == pytest.approx(len(expected) / total)
+    assert {prog.language.word(m) for m in prog.solver.models()} == expected
+    ## the probability that the word has length at least 3, given that it is accepted
+    longer = sum(len(w) >= 3 for w in expected) / len(expected)
+    assert 1 - prog.inference(query="Qpad_3").inference.item() == pytest.approx(longer)
+
+
+def test_up_to_declared_in_the_program():
+    @Parser(language="brasp", alphabet="ab")
+    def prog(i):
+        length(4, up_to=True)  # type: ignore
+        y = Qb[i]  # type: ignore
+        return y
+
+    ## words of length 1 to 4 that end with b
+    assert prog.language.up_to and prog.inference(mode="Count").inference.item() == 1 + 2 + 4 + 8
+
+
+def test_up_to_syntax():
+    for declaration in ["length(4, up_to=1)", "length(4, pad=True)", "length(up_to=True)"]:
+        with pytest.raises(BraspSyntaxError, match="up_to=True"):
+            Parser(language="brasp", alphabet="ab").parse(
+                f"def prog(i):\n    {declaration}\n    y = Qb[i]\n    return y\n")
+
+
+def test_automaton_count_up_to():
+    prog = past_only("warm-up")
+    dfa = prog.language.automaton(prog.python_prog)
+    assert dfa.count(6, up_to=True) == sum(dfa.count(m) for m in range(1, 7))

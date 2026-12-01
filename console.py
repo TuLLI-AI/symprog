@@ -612,8 +612,17 @@ LANGUAGE_SETTINGS = {
         "direct: the formulas are applied one by one, minimizing the vtree along the way. "
         "automaton: the program becomes its minimal DFA, unrolled over the positions (a circuit "
         "linear in the length; for programs whose masks only look at the past: before, upto).",
+    ), (
+        "up_to", "Words", [False, True],
+        "Which words inference is over: those of the declared length n, or all words of length 1 to n "
+        "(each equally likely). Shorter words are padded with the symbol `pad` (variables `Qpad_<i>`): the "
+        "pads form a suffix, masks that look ahead skip them, and the output is read at the word's last "
+        "position. Also `length(n, up_to=True)` in the program.",
     )],
 }
+
+## how the choices of a setting are shown, if not as themselves
+SETTING_LABELS = {"up_to": {False: "of length n", True: "of length 1 to n"}}
 
 
 ## semirings of the inference modes, for the circuit panel (and the disabled algebra panel):
@@ -1135,7 +1144,14 @@ SNIPPET_CALLS = {
         "model = compile_transformer(prog)\n"
         "for word in prog.language.queries:\n"
         "    reading = model.reading(word)  ## every vector as a probability, every head's attention\n"
-        "    print(word, {name: [round(p, 3) for p in ps] for name, ps in reading.probability.items()})"
+        "    print(word, {name: [round(p, 3) for p in ps] for name, ps in reading.probability.items()})\n\n"
+        "## perturbed, then read back as a program, and compared with the original on all words of length 6\n"
+        "from symprog.lang.languages.brasp_decompiler import decompile, disagreement\n"
+        "noisy = compile_transformer(prog).randomize(0.05, seed=0)\n"
+        "decompiled = decompile(noisy)\n"
+        "print(decompiled)  ## annotated with each table's confidence and each head's margins\n"
+        "back = Parser(language=\"brasp\", alphabet=prog.language.alphabet).parse(decompiled.source)\n"
+        "print(disagreement(prog, back, n=6))"
     ),
 }
 
@@ -1234,8 +1250,9 @@ def brasp_semantics_problem(prog) -> str | None:
                 "when it is true at the last position). This program returns "
                 f"{len(language.architecture.outputs)}: {', '.join(language.architecture.outputs)}.")
     if language.length is None:
-        return ("Inference is over all words of a fixed length: add e.g. `length(6)` to the program. "
-                "The circuit's models are then the accepted words of that length.")
+        return ("Inference is over all words of a fixed length: add e.g. `length(6)` to the program "
+                "(or `length(6, up_to=True)` for the words of length 1 to 6). The circuit's models are "
+                "then the accepted words.")
     return None
 
 
@@ -1246,37 +1263,47 @@ def brasp_probability_style(value: float) -> str:
 def render_brasp_inference(prog) -> None:
     """How many words of the declared length are accepted, and where each symbol occurs in
     the accepted words, computed on the circuit."""
+    from symprog.lang.languages.brasp import PAD, word_count
     language = prog.language
-    n, k = language.length, len(language.alphabet)
+    n, k, up_to = language.length, len(language.alphabet), language.up_to
+    words = word_count(k, n, up_to)
+    lengths = f"of length 1 to {n}" if up_to else f"of length {n}"
     count = int(round(prog.inference(mode="Count").inference.item()))
     prob = prog.inference(mode="Prob").inference.item()
     with st.container(horizontal=True, gap="medium"):
-        st.metric("Accepted words", f"{count:,} of {k ** n:,}", help=f"Words of length {n} over {''.join(language.alphabet)}.")
-        st.metric("P(accepted)", f"{prob:.4g}", help="With uniformly random, independent symbols: Count / |Σ|ⁿ.")
+        st.metric("Accepted words", f"{count:,} of {words:,}", help=f"Words {lengths} over {''.join(language.alphabet)}.")
+        st.metric("P(accepted)", f"{prob:.4g}",
+                  help="Every word equally likely: Count / " + ("(|Σ| + |Σ|² + … + |Σ|ⁿ)." if up_to else "|Σ|ⁿ."))
         st.metric("Circuit size", f"{len(sdd_nodes(prog.solver._formula_obj)):,}", help="Nodes of the compiled SDD.")
     if count == 0:
-        st.warning(f"No word of length {n} is accepted, so conditional probabilities are undefined.")
+        st.warning(f"No word {lengths} is accepted, so conditional probabilities are undefined.")
         return
 
     ## P(symbol at position | accepted), one query per input variable
+    symbols = language.alphabet + ([PAD] if up_to else [])
     table = pd.DataFrame(
-        [[prog.inference(query=f"Q{a}_{i}").inference.item() for a in language.alphabet] for i in range(1, n + 1)],
+        [[prog.inference(query=f"Q{a}_{i}").inference.item() for a in symbols] for i in range(1, n + 1)],
         index=[f"position {i}" for i in range(1, n + 1)],
-        columns=language.alphabet,
+        columns=language.alphabet + (["(ended)"] if up_to else []),
     )
     st.dataframe(table.style.map(brasp_probability_style).format("{:.3f}"), width="stretch")
     st.caption(
-        f"P(symbol at position | accepted), over the words of length {n}: each value is the "
+        f"P(symbol at position | accepted), over the words {lengths}: each value is the "
         f"query `Q<symbol>_<position>` on the circuit, e.g. `prog.inference(query=\"Q{language.alphabet[0]}_1\")`, "
         "without listing the accepted words."
+        + (" (ended) is the padding, `Qpad_<position>`: the probability that the accepted word is shorter "
+           "than the position." if up_to else "")
     )
 
 
 def render_brasp_models(prog) -> None:
     """The accepted words (the circuit's models), checked against running the program on
     every word of the declared length."""
+    from symprog.lang.languages.brasp import word_count
     language = prog.language
-    n, k = language.length, len(language.alphabet)
+    n, k, up_to = language.length, len(language.alphabet), language.up_to
+    total = word_count(k, n, up_to)
+    lengths = f"of length 1 to {n}" if up_to else f"of length {n}"
     prog.inference()  ## builds the circuit
     models = list(itertools.islice(prog.solver.models(), MAX_MODELS + 1))
     if len(models) > MAX_MODELS:
@@ -1284,16 +1311,17 @@ def render_brasp_models(prog) -> None:
         return
     words = sorted(language.word(m) for m in models)
 
-    if k ** n <= MAX_BRASP_WORDS:
+    if total <= MAX_BRASP_WORDS:
         executed = set()
-        for word in map("".join, itertools.product(language.alphabet, repeat=n)):
-            (vector,) = brasp_outputs(prog.prog(word)).values()
-            if vector[n]:
-                executed.add(word)
+        for m in range(1 if up_to else n, n + 1):
+            for word in map("".join, itertools.product(language.alphabet, repeat=m)):
+                (vector,) = brasp_outputs(prog.prog(word)).values()
+                if vector[m]:
+                    executed.add(word)
         if executed == set(words):
             st.success(
                 f"The circuit's models are exactly the words the program accepts when run on each "
-                f"of the {k ** n:,} words of length {n}."
+                f"of the {total:,} words {lengths}."
             )
         else:
             st.error(
@@ -1301,13 +1329,16 @@ def render_brasp_models(prog) -> None:
                 f"models, {sorted(executed - set(words))[:5]} are only accepted when run."
             )
     else:
-        st.caption(f"Not checked by running the program: {k ** n:,} words is too many.")
+        st.caption(f"Not checked by running the program: {total:,} words is too many.")
 
+    if up_to:
+        words.sort(key=lambda w: (len(w), w))
     st.dataframe(
-        pd.DataFrame({"accepted word": words, "probability": [1 / k ** n] * len(words)}),
+        pd.DataFrame({"accepted word": words, "probability": [1 / total] * len(words)}),
         hide_index=True, width="stretch",
     )
-    st.caption(f"{len(words):,} accepted words of length {n}, each with probability 1/{k}^{n}.")
+    st.caption(f"{len(words):,} accepted words {lengths}, each with probability 1/{total:,}"
+               + (" (shown without their padding)." if up_to else f" = 1/{k}^{n}."))
 
 
 def automaton_dot(dfa) -> str:
@@ -1447,6 +1478,12 @@ def render_automaton(prog) -> None:
     )
     st.markdown("**Unrolled**")
     render_unrolled(dfa, n, key=f"unroll_{hash(prog.python_prog)}")
+    if prog.language.up_to:
+        st.caption(
+            "Drawn for the words of length n. With the words of length 1 to n, each accepting node also "
+            "has an exit \"the word ends here\": padding at every later position (one more chain of n "
+            "nodes in the circuit)."
+        )
 
 
 def render_brasp_semantics(prog, code: str, output_options: list[str], options: tuple = ()) -> None:
@@ -1812,6 +1849,117 @@ def render_compiled_tables(model) -> None:
     )
 
 
+@st.cache_resource(max_entries=16, show_spinner="Decompiling…")
+def decompiled_transformer(_model, code: str, settings: tuple, scale: float, seed: int, reinit: bool):
+    """The compiled transformer, perturbed (or re-initialized), and its decompilation (cached by
+    the program's code, the compilation settings and the noise)."""
+    import copy
+    from symprog.lang.languages.brasp_decompiler import decompile
+    model = copy.deepcopy(_model)
+    if scale > 0:
+        model.randomize(scale, seed=seed, reinit=reinit)
+    return model, decompile(model)
+
+
+@st.cache_data(max_entries=32, show_spinner="Comparing the programs on every word…")
+def exact_disagreement(_prog, _back, code: str, source: str, n: int, up_to: bool):
+    """The exact disagreement of the program and a decompiled program, on the words of length
+    n (or 1 to n)."""
+    from symprog.lang.languages.brasp_decompiler import disagreement
+    return disagreement(_prog, _back, n, up_to=up_to)
+
+
+def render_decompiled(prog, model, words: list[str]) -> None:
+    """The (perturbed) transformer decompiled into a B-RASP program, next to the original."""
+    from symprog.lang.languages.brasp import Run
+    from symprog.lang.languages.brasp_decompiler import observed_agreement
+    language = prog.language
+    key = hash(prog.python_prog)
+    with st.container(horizontal=True, gap="medium"):
+        scale = st.slider("Noise", min_value=0.0, max_value=0.5, value=0.0, step=0.005, format="%.3f",
+                          key=f"decompile_scale_{key}",
+                          help="Gaussian noise added to every weight matrix (dense: zeros too), with standard "
+                               "deviation this fraction of the matrix's largest entry.")
+        seed = st.number_input("Seed", min_value=0, max_value=10_000, value=0, key=f"decompile_seed_{key}")
+        reinit = st.toggle("Re-initialize", value=False, key=f"decompile_reinit_{key}",
+                           help="Draw every weight afresh from N(0, noise²), as at initialization, instead of "
+                                "perturbing the compiled weights.")
+        n = st.number_input("Compare on words of length", min_value=1, max_value=16,
+                            value=min(language.length or 6, 8), key=f"decompile_n_{key}",
+                            help="The exact number of words of this length where the programs' outputs differ, "
+                                 "from one circuit for both programs.")
+        up_to = st.toggle("Up to that length", value=True, key=f"decompile_up_to_{key}",
+                          help="Compare on every word of length 1 to n (padded, as in inference), instead of "
+                               "only those of length n.")
+    settings = (model.max_length, model.gap, model.beta)
+    try:
+        noisy, d = decompiled_transformer(model, prog.python_prog, settings, float(scale), int(seed), bool(reinit))
+        back = Parser(language="brasp", alphabet=language.alphabet).parse(d.source)
+    except Exception as e:  # noqa: BLE001 (shown to the user)
+        st.error(f"Could not decompile: {e}")
+        return
+    try:
+        result = exact_disagreement(prog, back, prog.python_prog + repr(settings), d.source, int(n), bool(up_to))
+    except Exception as e:  # noqa: BLE001
+        result = None
+        st.warning(f"Could not compare the programs exactly: {e}")
+    observed = observed_agreement(noisy, back, words[-300:])
+    hard = sum(r.hard for r in d.heads.values())
+
+    with st.container(horizontal=True, gap="medium"):
+        st.metric("Disagreeing words", f"{result.count:,}/{result.total:,}" if result else "–",
+                  help=f"Words of length {'1 to ' if up_to else ''}{n} where an output of the decompiled "
+                       "program differs from the original's at some position: exact, by model counting.")
+        st.metric("Table confidence", f"{d.confidence:.3f}",
+                  help="The smallest |2·Pr − 1| over the rows of the operations' conditional probability "
+                       "tables (clamped): 1 when every FFN is deterministic, 0 when some row is a coin flip.")
+        st.metric("Hard heads", f"{hard}/{len(d.heads)}",
+                  help="Heads whose matches beat BOS by a wide margin (> 5) and whose neighboring matches "
+                       "differ by more than 5: close to hard attention.")
+        st.metric("Observed agreement", f"{min(observed.values()):.3f}" if observed else "–",
+                  help="Run on actual words (not clamped), the fraction of positions where the transformer's "
+                       "coordinate has the sign of the decompiled program's vector; the smallest over the "
+                       "vectors. The gap with the clamped reading measures how un-Boolean the residual is.")
+    if result and result.example:
+        ra, rb = Run(language.alphabet, result.example), Run(language.alphabet, result.example)
+        prog.prog(ra)
+        back.prog(rb)
+        st.markdown(f"Counterexample: `{result.example}` — " + "; ".join(
+            f"`{name}` original {ra.vectors[name]!r}, decompiled {rb.vectors[name]!r}" for name in result.names
+            if ra.vectors[name] != rb.vectors[name]))
+    for note in d.notes:
+        st.warning(note)
+
+    original, decompiled = st.columns(2)
+    with original:
+        st.markdown("**Original**")
+        st.code(getattr(prog, "_prog_str", None) or "", language="python")
+    with decompiled:
+        st.markdown("**Decompiled**" + (" (from the compiled weights)" if scale == 0 else ""))
+        st.code(d.annotated, language="python")
+
+    st.markdown("**Heads**, read off W_Q, W_K (score and direction) and W_V W_O (values)")
+    st.dataframe(pd.DataFrame([{
+        "head": r.name, "layer": r.layer, "direction": "rightmost" if r.choose == "last" else "leftmost",
+        "per position": r.slope, "score margin": r.margin, "hard": r.hard,
+        "found (match, BOS)": f"{r.found[0]:+.2f}, {r.found[1]:+.2f}",
+    } for r in d.heads.values()]).style.format({"per position": "{:+.1f}", "score margin": "{:.1f}"}),
+        hide_index=True, width="stretch")
+    if observed:
+        st.markdown("**Observed agreement** of each vector (actual runs, signs of the coordinates)")
+        st.dataframe(pd.DataFrame([observed]).style.map(probability_style).format("{:.3f}"),
+                     hide_index=True, width="stretch")
+    st.caption(
+        "Decompilation reads each component by clamping the coordinates it declares as inputs to ±1: each "
+        "FFN operation becomes a conditional probability table, rounded at 1/2 and minimized into a Boolean "
+        "expression; each head's score holds where the logit of a key beats BOS's, its direction is the "
+        "sign of its slope in `pos`, and its values come from W_V W_O. Operations with one attention are "
+        "folded back into `last(...)`/`first(...)`; otherwise a head's signals become vectors of their own "
+        "(`h__found`, `h__v_at_j`). In Python: `decompile(model)` and `disagreement(prog, other, n)` in "
+        "`symprog.lang.languages.brasp_decompiler`, and `model.randomize(scale, seed)`."
+    )
+
+
 def render_compiled_transformer(prog) -> None:
     """The program compiled into the weights of a transformer (`brasp_compiler`)."""
     from symprog.lang.languages.brasp_compiler import compile_transformer  # noqa: F401 (import errors show here)
@@ -1855,9 +2003,12 @@ def render_compiled_transformer(prog) -> None:
     if wrong:
         st.error("Disagreements (word, vector): " + ", ".join(f"`{w}` {v}" for w, v in wrong[:10]))
 
-    run_tab, weights_tab, tables_tab, layout_tab = st.tabs(["Run", "Weights", "FFN tables", "Layout"])
+    run_tab, weights_tab, tables_tab, layout_tab, decompile_tab = st.tabs(
+        ["Run", "Weights", "FFN tables", "Layout", "Decompile"])
     with run_tab:
         render_compiled_run(prog, model)
+    with decompile_tab:
+        render_decompiled(prog, model, words)
     with weights_tab:
         render_compiled_weights(model)
     with tables_tab:
@@ -1985,8 +2136,10 @@ def render_tab(language: str) -> None:
         )
         settings = {}
         for keyword, label, choices, help_ in LANGUAGE_SETTINGS.get(language, []):
+            labels = SETTING_LABELS.get(keyword, {})
             settings[keyword] = st.segmented_control(
                 label, choices, default=choices[0], key=f"setting_{language}_{keyword}", help=help_,
+                format_func=lambda v, labels=labels: labels.get(v, str(v)),
             ) or choices[0]
         ## only non-default settings are passed (and shown in the Python code)
         options = tuple((k, v) for (k, _, choices, _), v in

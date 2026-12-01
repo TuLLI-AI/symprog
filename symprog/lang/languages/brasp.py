@@ -28,7 +28,8 @@ prog.execute()         # {'abba': Vector(0 0 1 0), 'ab': Vector(0 0)}: runs on t
 `alphabet("ab")` declares the symbols (one character each; alternatively,
 `@Parser(language="brasp", alphabet="ab")`), and each `query("...")` adds an input word.
 `length(n)` declares the length of the words for inference: `prog.inference(mode="Count")`
-counts the accepted words of length n (see `BraspLanguage`).
+counts the accepted words of length n (see `BraspLanguage`), and `length(n, up_to=True)` those
+of length 1 to n.
 
 The constructs are:
 
@@ -193,23 +194,94 @@ class Run(Builder):
         return self.vectors[name]
 
 
+## the padding symbol of words of length up to n (`Compile(..., up_to=True)`): its input
+## variables are `Qpad_<i>`
+PAD = "pad"
+
+
+class _Future(list):
+    """The candidates of a mask that looks ahead (`after`, `onwards`, `everywhere`), which
+    may include padding positions."""
+
+
+def word_count(k: int, n: int, up_to: bool = False) -> int:
+    """The number of words over k symbols of length n, or of length 1 to n."""
+    return sum(k ** m for m in range(1, n + 1)) if up_to else k ** n
+
+
 class Compile(Builder):
     """Builds a program for all words of length n. Each symbol at each position is an
     input variable `Q<symbol>_<i>`, and each defined vector gets one variable per position,
-    `<prefix><name>_<i>`, defined by a biconditional (constants stay constants)."""
+    `<prefix><name>_<i>`, defined by a biconditional (constants stay constants).
 
-    def __init__(self, alphabet, n: int, prefix: str = ""):
-        self.alphabet, self.n, self.prefix = list(alphabet), n, prefix
+    With `up_to`, for all words of length 1 to n: a shorter word is followed by padding,
+    the symbol `pad` (variables `Qpad_<i>`), with the constraints that the pads form a suffix
+    and that position 1 is not one (the empty word is left out). A position holds a pad or
+    exactly one real symbol, so its symbol vectors are all false there. The masks that look
+    ahead skip the pads, so a real position sees exactly the word (as when the program runs
+    on it), and the output is read at the last real position (`accepts`)."""
+
+    def __init__(self, alphabet, n: int, prefix: str = "", up_to: bool = False):
+        self.alphabet, self.n, self.prefix, self.up_to = list(alphabet), n, prefix, up_to
         self.positions = range(1, n + 1)
         self.Q = {a: Vector([f"Q{a}_{i}" for i in self.positions]) for a in self.alphabet}
-        self.inputs = [f"Q{a}_{i}" for i in self.positions for a in self.alphabet]
+        symbols = self.alphabet + ([PAD] if up_to else [])
+        self.inputs = [f"Q{a}_{i}" for i in self.positions for a in symbols]
         ## each position holds exactly one symbol (`Xor` of several arguments means exactly one)
         self.formulas = [
-            f"Xor({', '.join(f'Q{a}_{i}' for a in self.alphabet)})" if len(self.alphabet) > 1
-            else f"Q{self.alphabet[0]}_{i}"
+            f"Xor({', '.join(f'Q{a}_{i}' for a in symbols)})" if len(symbols) > 1
+            else f"Q{symbols[0]}_{i}"
             for i in self.positions
         ]
+        if up_to:
+            self.formulas.append(f"Not({self.pad(1)})")
+            self.formulas += [f"Or(Not({self.pad(i)}), {self.pad(i + 1)})" for i in range(1, n)]
         self.defined = []
+
+    def pad(self, i: int) -> str:
+        """The variable "position i is padding"."""
+        return f"Q{PAD}_{i}"
+
+    @property
+    def words(self) -> int:
+        """The number of words the input variables encode."""
+        return word_count(len(self.alphabet), self.n, self.up_to)
+
+    ## with padding, masks that look ahead offer only the real positions
+    def after(self, i, head=None):
+        candidates = super().after(i, head)
+        return _Future(candidates) if self.up_to else candidates
+
+    def everywhere(self, i, head=None):
+        candidates = super().everywhere(i, head)
+        return _Future(candidates) if self.up_to else candidates
+
+    def onwards(self, i, head=None):
+        candidates = super().onwards(i, head)
+        return _Future(candidates) if self.up_to else candidates
+
+    def _real(self, candidates, score):
+        if isinstance(candidates, _Future):
+            return lambda j: And(score(j), Not(self.pad(j)))
+        return score
+
+    def last(self, candidates, score, value, default):
+        return super().last(candidates, self._real(candidates, score), value, default)
+
+    def first(self, candidates, score, value, default):
+        return super().first(candidates, self._real(candidates, score), value, default)
+
+    def ends(self, m: int):
+        """The formula "the word ends at position m" (its last real position)."""
+        if not self.up_to:
+            return m == self.n
+        return Not(self.pad(m)) if m == self.n else And(Not(self.pad(m)), self.pad(m + 1))
+
+    def accepts(self, vector: Vector):
+        """The formula "the output `vector` is true at the last position of the word"."""
+        if not self.up_to:
+            return vector[self.n]
+        return Or(*[And(vector[m], self.ends(m)) for m in self.positions])
 
     def define(self, name, values):
         out = []
@@ -224,9 +296,10 @@ class Compile(Builder):
         return Vector(out)
 
     def word(self, model: dict) -> str:
-        """The input word of a model (an assignment to the variables)."""
+        """The input word of a model (an assignment to the variables), without its padding."""
         return "".join(
             next(a for a in self.alphabet if model[f"Q{a}_{i}"]) for i in self.positions
+            if not (self.up_to and model[self.pad(i)])
         )
 
 
@@ -363,16 +436,19 @@ class Automaton:
                     reached[k + 1] |= set(values[k][q].values())
         return [{q: values[k][q] for q in sorted(reached[k])} for k in range(n + 1)]
 
-    def count(self, n: int) -> int:
-        """The number of accepted words of length n (forward algorithm)."""
-        weights = {self.start: 1}
-        for _ in range(n):
+    def count(self, n: int, up_to: bool = False) -> int:
+        """The number of accepted words of length n, or of length 1 to n with `up_to`
+        (forward algorithm)."""
+        weights, total = {self.start: 1}, 0
+        for m in range(1, n + 1):
             nxt: dict[int, int] = {}
             for q, w in weights.items():
                 for a in self.alphabet:
                     nxt[self.delta[q][a]] = nxt.get(self.delta[q][a], 0) + w
             weights = nxt
-        return sum(w for q, w in weights.items() if q in self.accepting)
+            if up_to or m == n:
+                total += sum(w for q, w in weights.items() if q in self.accepting)
+        return total
 
 
 @dataclass
@@ -448,23 +524,35 @@ def automaton(run: Callable, alphabet: list[str], heads: list[HeadSummary], modu
     return Automaton(list(alphabet), delta, 0, accepting).minimize()
 
 
-def unroll(automaton: Automaton, n: int, manager, literal: Callable):
+def unroll(automaton: Automaton, n: int, manager, literal: Callable, up_to: bool = False):
     """The words of length n that the automaton accepts, as an SDD: one node per state and
     position, `node(k, q) = Or_a (exactly a at position k+1) And node(k+1, delta(q, a))`, so
     the SDD has at most n x states decision nodes (with a right-linear vtree in position
-    order, it is the automaton's OBDD). `literal(a, k)` is the SDD literal of symbol a at k."""
+    order, it is the automaton's OBDD). `literal(a, k)` is the SDD literal of symbol a at k.
+
+    With `up_to`, the words of length 1 to n, padded with `PAD` (`literal(PAD, k)`): each node
+    also has the exit "the word ended in q": `(exactly pad from position k+1 on) And (q is
+    accepting)`, for k >= 1 (the empty word is left out). This adds one chain of n pad nodes."""
+    symbols = list(automaton.alphabet) + ([PAD] if up_to else [])
     nodes = {q: manager.true() if q in automaton.accepting else manager.false()
              for q in range(automaton.size)}
+    pads = manager.true()  ## positions k+1..n are all padding
     for k in range(n, 0, -1):
-        symbols = {a: literal(a, k) for a in automaton.alphabet}
-        exactly = {a: symbols[a] for a in automaton.alphabet}
-        for a in automaton.alphabet:
-            for b in automaton.alphabet:
+        literals = {a: literal(a, k) for a in symbols}
+        exactly = {a: literals[a] for a in symbols}
+        for a in symbols:
+            for b in symbols:
                 if b != a:
-                    exactly[a] = manager.conjoin(exactly[a], manager.negate(symbols[b]))
-        nodes = {q: functools.reduce(manager.disjoin, [
-                    manager.conjoin(exactly[a], nodes[automaton.delta[q][a]]) for a in automaton.alphabet])
-                 for q in range(automaton.size)}
+                    exactly[a] = manager.conjoin(exactly[a], manager.negate(literals[b]))
+        if up_to:
+            pads = manager.conjoin(exactly[PAD], pads)  ## positions k..n
+        new = {}
+        for q in range(automaton.size):
+            options = [manager.conjoin(exactly[a], nodes[automaton.delta[q][a]]) for a in automaton.alphabet]
+            if up_to and k >= 2 and q in automaton.accepting:
+                options.append(pads)
+            new[q] = functools.reduce(manager.disjoin, options)
+        nodes = new
     return nodes[automaton.start]
 
 
@@ -708,7 +796,7 @@ class BraspTransformer(ast.NodeTransformer):
     - the body is a sequence of assignments `name = expression`, with one `return`;
     - `alphabet("...")` (at most once, before the assignments) declares the symbols,
       `query("...")` (anywhere) adds an input word, and `length(n)` (at most once, anywhere)
-      the length of the words for inference;
+      the length of the words for inference (`length(n, up_to=True)`: of length 1 to n);
     - each name is defined once, before it is used (straight-line code);
     - vectors are always indexed by a position variable in scope: `x[i]`, or `x[j]` inside
       an attention;
@@ -721,6 +809,7 @@ class BraspTransformer(ast.NodeTransformer):
         self.alphabet: list[str] | None = list(alphabet) if alphabet else None
         self.queries: list[str] = []
         self.length: int | None = None
+        self.up_to = False  ## `length(n, up_to=True)`: the words of length 1 to n
         self.symbol_vectors: dict[str, str] = {}
         self.vectors: set[str] = set()
         self.bound: list[str] = []  ## position variables in scope: [i], or [i, j] in an attention
@@ -861,13 +950,19 @@ class BraspTransformer(ast.NodeTransformer):
         self.queries.append(word)
 
     def declare_length(self, statement: ast.Expr) -> None:
-        """`length(n)`: the length of the words that inference is over."""
+        """`length(n)`: the length of the words that inference is over; `length(n, up_to=True)`:
+        all words of length 1 to n."""
         call = statement.value
         if self.length is not None:
             self.error(statement, "declare the length once")
-        if len(call.args) != 1 or call.keywords or not is_int(call.args[0]) or call.args[0].value < 1:
-            self.error(statement, "write `length(n)`, with a whole number n >= 1")
+        keywords = {k.arg: k.value for k in call.keywords}
+        if len(call.args) != 1 or not is_int(call.args[0]) or call.args[0].value < 1 \
+                or set(keywords) - {"up_to"} or not all(isinstance(v, ast.Constant) and type(v.value) is bool
+                                                      for v in keywords.values()):
+            self.error(statement, "write `length(n)`, with a whole number n >= 1 (or `length(n, up_to=True)` "
+                                  "for the words of length 1 to n)")
         self.length = call.args[0].value
+        self.up_to = bool(keywords["up_to"].value) if "up_to" in keywords else False
 
     def define(self, node: ast.Assign, position: str) -> ast.Assign:
         """`name = e`  ->  `name = _p.vector('name', lambda i: e')`."""
@@ -1077,7 +1172,10 @@ class BraspLanguage(ASTModelingLanguage):
     **Inference** is over the words of a fixed length n, declared with `length(n)` in the
     program (or `Parser(..., length=n)`), for a recognizer (a program with one output
     vector): the solver's models are the words of length n whose output is true at the last
-    position, each symbol of a word being uniformly random and independent. So
+    position, each symbol of a word being uniformly random and independent. With
+    `length(n, up_to=True)` (or `Parser(..., up_to=True)`), over the words of length 1 to n
+    instead, each equally likely: a shorter word is padded to length n with the symbol `pad`
+    (variables `Qpad_<i>`, see `Compile`), and its output is read at its last position. So
     `prog.inference(mode="Count")` counts the accepted words, `mode="Prob"` gives the
     fraction of words that are accepted, and `query="Qa_3"` gives P(a at position 3 | accepted).
     The input variables are `Q<symbol>_<position>`, and each vector `x` of the program has
@@ -1099,7 +1197,7 @@ class BraspLanguage(ASTModelingLanguage):
     """
 
     def __init__(self, alphabet=None, length: int | None = None, compilation: str = "cnf",
-                 project: bool = True, **solver_kwargs) -> None:
+                 project: bool = True, up_to: bool = False, **solver_kwargs) -> None:
         if compilation not in COMPILATIONS:
             raise ValueError(f"compilation is one of {', '.join(map(repr, COMPILATIONS))}, not {compilation!r}")
         super().__init__(**solver_kwargs)
@@ -1108,6 +1206,7 @@ class BraspLanguage(ASTModelingLanguage):
         self.alphabet: list[str] | None = list(alphabet) if alphabet else None
         self.queries: list[str] = []
         self.length: int | None = length
+        self.up_to = up_to  ## inference over the words of length 1 to `length` (padded)
         self.architecture: Architecture | None = None  ## the program as a transformer (see `Architecture`)
         self.compiled: Compile | None = None           ## the program compiled by `semantics`
         self._automata: dict = {}                      ## DFAs, by program and output
@@ -1131,6 +1230,7 @@ class BraspLanguage(ASTModelingLanguage):
             if self.length is not None and self.length != transformer.length:
                 raise BraspSyntaxError(f"the program declares length({transformer.length}), but the Parser length={self.length}")
             self.length = transformer.length
+        self.up_to = self.up_to or transformer.up_to
         self.architecture = architecture(
             [f"Q{a}" for a in self.alphabet], transformer.operations, unique(transformer.outputs)
         )
@@ -1142,7 +1242,7 @@ class BraspLanguage(ASTModelingLanguage):
             raise ValueError('inference is over the words of a fixed length: add e.g. `length(10)` to the program')
         return self.compile(program, self.length)
 
-    def compile(self, program: str, n: int, output: str | None = None) -> Solver:
+    def compile(self, program: str, n: int, output: str | None = None, up_to: bool | None = None) -> Solver:
         """A solver whose models are the words of length n that the program accepts (its
         output is true at the last position), with uniform, independent symbols.
 
@@ -1151,7 +1251,11 @@ class BraspLanguage(ASTModelingLanguage):
             n: the length of the words.
             output: for a program that returns a dict of vectors, the key of the vector that
                 decides acceptance (by default, the program must return one vector).
+            up_to: the words of length 1 to n instead (by default, the language's `up_to`),
+                padded with `pad` (see `Compile`): every word has the same weight, so `Prob`
+                is the fraction of these words that are accepted.
         """
+        up_to = self.up_to if up_to is None else up_to
         if output is None and len(self.architecture.outputs) != 1:
             raise ValueError(
                 "inference needs a recognizer, a program that returns one output vector "
@@ -1161,12 +1265,12 @@ class BraspLanguage(ASTModelingLanguage):
             raise ValueError("the length of the words is at least 1")
 
         if self.compilation == "automaton":
-            return self.compile_automaton(program, n, output)
+            return self.compile_automaton(program, n, output, up_to)
 
         ## run the rewritten program with a `Compile` builder
         run = self.runner(program, output)
-        compiled = Compile(self.alphabet, n)
-        accept = run(compiled)[n]
+        compiled = Compile(self.alphabet, n, up_to=up_to)
+        accept = compiled.accepts(run(compiled))
 
         formulas = list(compiled.formulas)
         if accept is False:  ## no word is accepted: a contradiction
@@ -1176,7 +1280,7 @@ class BraspLanguage(ASTModelingLanguage):
 
         options = dict(
             var_list=compiled.inputs + compiled.defined,
-            var_weights={v: 1 / len(self.alphabet) for v in compiled.inputs},
+            var_weights={v: symbol_weight(len(self.alphabet), n, up_to) for v in compiled.inputs},
             aux_vars=set(compiled.defined),
             categoricals=set(compiled.inputs),  ## exactly one symbol per position, w(not Qa_i) = 1
             **self.solver_kwargs,
@@ -1227,20 +1331,22 @@ class BraspLanguage(ASTModelingLanguage):
             )
         return self._automata[key]
 
-    def compile_automaton(self, program: str, n: int, output: str | None = None) -> Solver:
+    def compile_automaton(self, program: str, n: int, output: str | None = None,
+                          up_to: bool | None = None) -> Solver:
         """The solver of `compile`, built by unrolling the program's DFA (see `unroll`), with a
         right-linear vtree in position order."""
+        up_to = self.up_to if up_to is None else up_to
         from pysdd.sdd import SddManager, Vtree
         from symprog.solvers.mapper import MapperRegistry
 
         dfa = self.automaton(program, output)
-        compiled = Compile(self.alphabet, n)
-        inputs = compiled.inputs  ## in position order: Qa_1, Qb_1, Qa_2, ...
+        compiled = Compile(self.alphabet, n, up_to=up_to)
+        inputs = compiled.inputs  ## in position order: Qa_1, Qb_1, (Qpad_1,) Qa_2, ...
         mapper = MapperRegistry.build_instance("sdd", var_list=inputs)
         vtree = Vtree(var_count=len(inputs), var_order=list(range(1, len(inputs) + 1)), vtree_type="right")
         mapper.manager = SddManager.from_vtree(vtree)
         mapper._sym_map = {name: mapper.manager.literal(k + 1) for k, name in enumerate(inputs)}
-        root = unroll(dfa, n, mapper.manager, lambda a, k: mapper._sym_map[f"Q{a}_{k}"])
+        root = unroll(dfa, n, mapper.manager, lambda a, k: mapper._sym_map[f"Q{a}_{k}"], up_to=up_to)
         ## the SDD library's iterator recurses along the vtree, which is right-linear (deep)
         sys.setrecursionlimit(max(sys.getrecursionlimit(), 20 * len(inputs) + 1000))
         options = dict(self.solver_kwargs)
@@ -1248,7 +1354,7 @@ class BraspLanguage(ASTModelingLanguage):
         solver = Solver.from_kwargs(
             solver=mapper,
             formulas=root,
-            var_weights={v: 1 / len(self.alphabet) for v in inputs},
+            var_weights={v: symbol_weight(len(self.alphabet), n, up_to) for v in inputs},
             categoricals=set(inputs),
             **options,
         )
@@ -1258,6 +1364,13 @@ class BraspLanguage(ASTModelingLanguage):
     def word(self, model: dict) -> str:
         """The word of a model of the solver."""
         return self.compiled.word(model)
+
+
+def symbol_weight(k: int, n: int, up_to: bool = False) -> float:
+    """The weight of each input variable (symbol or pad at a position), so that every word has
+    weight 1 / (number of words): the weighted model count is the fraction of the words
+    (of length n, or 1 to n) that are accepted."""
+    return word_count(k, n, up_to) ** (-1 / n)
 
 
 def project(solver: Solver, names: list[str]) -> None:

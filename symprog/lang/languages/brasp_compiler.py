@@ -416,6 +416,24 @@ class CompiledTransformer(nn.Module):
     def parameter_count(self) -> int:
         return sum(p.numel() for p in self.parameters())
 
+    ## random weights ---------------------------------------------------------------
+
+    @torch.no_grad()
+    def randomize(self, scale: float = 0.1, seed: int = 0, reinit: bool = False) -> "CompiledTransformer":
+        """Perturbs the weights in place (and returns the model), keeping the shapes, the
+        attention masks and the layout. Each weight matrix gets Gaussian noise with standard
+        deviation `scale` times its largest entry (dense: the zeros are perturbed too, so the
+        components start reading coordinates the program does not declare). With `reinit`,
+        the weights are instead drawn afresh, N(0, scale^2), as at initialization."""
+        generator = torch.Generator().manual_seed(seed)
+        for p in self.parameters():
+            noise = torch.randn(p.shape, generator=generator)
+            if reinit:
+                p.copy_(scale * noise)
+            else:
+                p.add_(scale * p.abs().max().clamp(min=1e-12) * noise)
+        return self
+
 
 # ----------------------------------------------------------------------------
 # The compiler
