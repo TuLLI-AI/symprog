@@ -531,3 +531,69 @@ def test_query_against_evidence_on_rule_head():
         query(k)
 
     assert probs(prog) == pytest.approx([0.29 / 0.71, 0.5 / 0.71, 0.0], abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Positive cycles: least-model semantics (BUG-2)
+# ---------------------------------------------------------------------------
+
+def test_cycle_does_not_support_itself():
+    """p and q only support each other when c is false; the least model makes both false
+    there. The completion p <-> q, q <-> (p | c) also allows p = q = true (0.667)."""
+    @Parser(language="plp")
+    def prog():
+        c: 0.5
+        p :- q
+        q :- p
+        q :- c
+        query(p)
+        query(q)
+
+    assert probs(prog) == pytest.approx([0.5, 0.5], abs=1e-6)
+
+
+def test_cycle_with_evidence():
+    """Two causes feeding a 3-cycle: a, b, d hold iff either cause does."""
+    @Parser(language="plp")
+    def prog():
+        c1: 0.3
+        c2: 0.4
+        a :- b
+        b :- d
+        d :- a
+        a :- c1
+        d :- c2
+        evidence(b, True)
+        query(c1)
+
+    assert probs(prog) == pytest.approx([0.3 / (1 - 0.7 * 0.6)], abs=1e-6)
+
+
+def test_cyclic_graph_reachability():
+    """path over the 2-cycle n1 <-> n2: path(n1, n1) needs both edges."""
+    @Parser(language="plp")
+    def prog():
+        e[n1, n2]: 0.6
+        e[n2, n1]: 0.5
+        path[X, Y] :- e[X, Y]
+        path[X, Y] :- e[X, Z] & path[Z, Y]
+        query(path[n1, n1])
+        query(path[n1, n2])
+
+    assert probs(prog) == pytest.approx([0.3, 0.6], abs=1e-6)
+
+
+def test_deterministic_closure_is_certain():
+    """A closure over certain facts folds to constants."""
+    @Parser(language="plp")
+    def prog():
+        e[n1, n2]: 1.0
+        e[n2, n3]: 1.0
+        e[n3, n1]: 1.0
+        w: 0.4
+        eq[X, Y] :- e[X, Y]
+        eq[X, Z] :- eq[X, Y] & eq[Y, Z]
+        q :- eq[n3, n2] & w
+        query(q)
+
+    assert probs(prog) == pytest.approx([0.4], abs=1e-6)

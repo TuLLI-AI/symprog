@@ -63,6 +63,27 @@ def _eval_numeric(node):
     return None
 
 
+class _Everything:
+    """A set containing every name: `_close_world` with it only folds constants."""
+
+    def __contains__(self, item):
+        return True
+
+
+def _substitute_names(node, mapping):
+    """A copy of `node` with each `Name` in `mapping` replaced by a constant (bool) or
+    another name (str)."""
+
+    class _Sub(ast.NodeTransformer):
+        def visit_Name(self, n):
+            if isinstance(n.ctx, ast.Load) and n.id in mapping:
+                v = mapping[n.id]
+                return ast.Constant(v) if isinstance(v, bool) else ast.Name(id=v, ctx=ast.Load())
+            return n
+
+    return _Sub().visit(copy.deepcopy(node))
+
+
 class PLPGroundingTransformer(ast.NodeTransformer):
     def __init__(self):
         self.predicate_domains = {}
@@ -824,20 +845,6 @@ class PLPSemantics(ast.NodeVisitor):
             formula = extract_cond(self.mapper, test=node.test, relax=True)
             self._conditionals.append(formula)
 
-    def visit_While(self, node):
-        for stmt in node.body:
-            if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
-                continue
-            target = stmt.targets[0]
-            if not isinstance(target, ast.Name) or not target.id.endswith('__new'):
-                continue
-            base_name = target.id.removesuffix('__new')
-            val = stmt.value
-            if isinstance(val, (ast.BoolOp, ast.UnaryOp, ast.Name, ast.Constant)):
-                lhs = extract_cond(self.mapper, test=ast.Name(id=base_name, ctx=ast.Load()), relax=True)
-                rhs = extract_cond(self.mapper, test=val, relax=True)
-                self._formulas.append(self.mapper.Biconditional(lhs, rhs))
-
     def visit_FunctionDef(self, node):
         self.generic_visit(node)
 
@@ -874,6 +881,7 @@ class PLPTransformer(ast.NodeTransformer):
         self._ad_variables = set()
         self._categorical_groups = []  # [["a", "b", "c"], ...] — AD groups
         self._fact_occurrences = {}  # {"b": [0.3, 0.6]} — one weight per fact statement
+        self.unrolled_vars = set()  # iteration copies of recursive heads, p__it1, ...
 
     def _parse_head(self, node):
         """Returns (name, weight, inhibitory).
@@ -1244,78 +1252,74 @@ class PLPTransformer(ast.NodeTransformer):
         inhibitors = [ast.UnaryOp(op=ast.Not(), operand=b) for b in neg_bodies]
         return ast.BoolOp(op=ast.And(), values=[pos_expr] + inhibitors) # type: ignore 
     
-    def _make_fixpoint_loop(self, scc):
-        """Emit a while-True loop that iterates SCC to fixpoint.
-        
-        Generates:
-            a = False; b = False
-            while True:
-                a_new = <body_a>
-                b_new = <body_b>
-                if a_new == a and b_new == b:
-                    break
-                a, b = a_new, b_new
+    def _make_unrolled_scc(self, scc, new_body):
+        """Emit a recursive component as its least fixpoint, unrolled into straight-line code.
+
+        The rules of a component ``scc`` with a positive cycle (e.g. ``p :- q``,
+        ``q :- p``, ``q :- c``) cannot be written as ``head = body`` alone: as formulas,
+        ``p <-> q, q <-> (p or c)`` also hold with p and q true when c is false, a
+        model in which p and q only support each other. ProbLog's semantics is the least
+        model, the limit of iterating the rules from all-false. Since the bodies are
+        monotone in the atoms of the component (negation within it is rejected by
+        stratification), every iteration that does not reach the fixpoint makes at
+        least one more atom true, so ``len(scc)`` iterations always reach it:
+
+            p__it1 = c            # q, p := False
+            q__it1 = c
+            p = q__it1            # iteration 2 = len(scc), written to the heads
+            q = p__it1 or c
+
+        Iteration 0 is substituted as ``False`` and every body simplified, so constants
+        do not become variables. Each ``x__itK`` becomes a deterministic variable.
         """
+        everything = _Everything()
+        # facts of weight 1 hold in every world of non-zero weight: fold them as True
+        certain = {
+            name: True for name, weight in self.fact_weights.items()
+            if weight == 1.0 and name not in self.evidence
+        }
+        values = {
+            head: _substitute_names(self._make_rule_value(head), certain) for head in scc
+        }
+        current: dict = {head: False for head in scc}   # head -> bool or variable name
         stmts = []
-        
-        # initialize all to False
-        for head in scc:
-            stmts.append(ast.Assign(
-                targets=[ast.Name(id=head, ctx=ast.Store())],
-                value=ast.Constant(False),
-            ))
-        
-        # build loop body
-        loop_body = []
-        new_names = {h: f"{h}__new" for h in scc}
-        
-        # assignments: a_new = <body>
-        for head in scc:
-            loop_body.append(ast.Assign(
-                targets=[ast.Name(id=new_names[head], ctx=ast.Store())],
-                value=self._make_rule_value(head),
-            ))
-        
-        # convergence check: if a_new == a and b_new == b: break
-        comparisons = []
-        for head in scc:
-            comparisons.append(ast.Compare(
-                left=ast.Name(id=new_names[head], ctx=ast.Load()),
-                ops=[ast.Eq()],
-                comparators=[ast.Name(id=head, ctx=ast.Load())],
-            ))
-        if len(comparisons) == 1:
-            test = comparisons[0]
-        else:
-            test = ast.BoolOp(op=ast.And(), values=comparisons)
-        
-        loop_body.append(ast.If(
-            test=test,
-            body=[ast.Break()],
-            orelse=[],
-        ))
-        
-        # update: a, b = a_new, b_new
-        loop_body.append(ast.Assign(
-            targets=[ast.Tuple(
-                elts=[ast.Name(id=h, ctx=ast.Store()) for h in scc],
-                ctx=ast.Store(),
-            )],
-            value=ast.Tuple(
-                elts=[ast.Name(id=new_names[h], ctx=ast.Load()) for h in scc],
-                ctx=ast.Load(),
-            ),
-        ))
-        
-        # while True: ...
-        stmts.append(ast.While(
-            test=ast.Constant(True),
-            body=loop_body,
-            orelse=[],
-        ))
-        
+        for k in range(1, len(scc) + 1):
+            last = k == len(scc)
+            updated = {}
+            for head in scc:
+                value = self._close_world(_substitute_names(values[head], current), everything)
+                if isinstance(value, bool) and not last:
+                    updated[head] = value
+                    continue
+                if isinstance(value, bool):
+                    value = self._constant_body(head, value, new_body)
+                target = head if last else f"{head}__it{k}"
+                if not last:
+                    self.unrolled_vars.add(target)
+                stmts.append(ast.Assign(targets=[ast.Name(id=target, ctx=ast.Store())], value=value))
+                updated[head] = target
+            if not last and all(isinstance(v, bool) for v in updated.values()) and updated == current:
+                # converged on constants: write them out and stop early
+                for head in scc:
+                    stmts.append(ast.Assign(
+                        targets=[ast.Name(id=head, ctx=ast.Store())],
+                        value=self._constant_body(head, updated[head], new_body),
+                    ))
+                return stmts
+            current = updated
         return stmts
-    
+
+    def _constant_body(self, head, value, new_body):
+        """A rule value that is constant, as a weight-1 or weight-0 variable."""
+        if value:
+            return self._certain_body(head, new_body)
+        name = f"{head}__false"
+        if name not in self.clause_weights:
+            self.clause_weights[name] = 0.0
+            self.variable_weights[name] = 0.0
+            new_body.append(make_sampler(name, 0.0))
+        return ast.Name(id=name, ctx=ast.Load())
+
     def _has_undefined(self, node, defined):
         """Check if a body expression references any undefined atom (closed-world → always false)."""
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
@@ -1450,7 +1454,7 @@ class PLPTransformer(ast.NodeTransformer):
         ## write out rules 
         for scc in sccs:
             if self._has_cycle(scc, pos_deps):
-                new_body.extend(self._make_fixpoint_loop(scc))
+                new_body.extend(self._make_unrolled_scc(scc, new_body))
             else:
                 new_body.append(self._make_simple_assignment(scc[0]))
         
@@ -1555,7 +1559,7 @@ class PLPLanguage(ASTModelingLanguage):
 
         ## collect the variables 
         self._variable_weights = transformer.variable_weights
-        self._deterministic_vars = set(transformer.rules.keys())
+        self._deterministic_vars = set(transformer.rules.keys()) | transformer.unrolled_vars
         self._categoricals = [frozenset(g) for g in transformer._categorical_groups]
 
         ## collect evidence and query variables 

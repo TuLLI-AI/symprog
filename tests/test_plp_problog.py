@@ -785,7 +785,7 @@ def test_non_derivable_propositional_returns_zero():
 
 
 # ---------------------------------------------------------------------------
-# [BUG] 23. Smokers network — cyclic recursion (biconditional admits non-minimal models)
+# [OK] 23. Smokers network — cyclic recursion (was BUG-2)
 # ---------------------------------------------------------------------------
 # ProbLog (8_smokers_network.pl):
 #   smokes(X) :- stress(X).
@@ -793,41 +793,39 @@ def test_non_derivable_propositional_returns_zero():
 #   evidence(smokes(2),true).
 #   query(smokes(1)).  % 0.5088
 #
-# BUG-2 — cyclic mutual recursion (smokes[p1] ↔ ...smokes[p2]... and vice versa)
-# allows non-minimal stable models in the biconditional encoding.  WMC counts
-# worlds where (smokes[p1]=T, smokes[p2]=T) is a spurious fixpoint, inflating the
-# result.  ProbLog enforces the minimal Herbrand model; symprog gets 0.5354 vs 0.5088.
+# FIXED: BUG-2 — cyclic mutual recursion (smokes[p1] ↔ ...smokes[p2]... and vice versa)
+# allowed non-minimal models in the biconditional encoding (0.5354 vs 0.5088).
+# Recursive components are now unrolled to their least fixpoint
+# (PLPTransformer._make_unrolled_scc).
 
-# @pytest.mark.xfail(reason="Cyclic recursion: biconditional encoding admits non-minimal "
-#                            "stable models (BUG-2).  Gets 0.5354 instead of ProbLog's 0.5088.")
-# def test_smokers():
-#     @Parser(language="plp")
-#     def prog():
-#         person[p1]: 1.0; person[p2]: 1.0; person[p3]: 1.0; person[p4]: 1.0
+def test_smokers():
+    @Parser(language="plp")
+    def prog():
+        person[p1]: 1.0; person[p2]: 1.0; person[p3]: 1.0; person[p4]: 1.0
 
-#         friend[p1, p2]: 1.0
-#         friend[p2, p1]: 1.0
-#         friend[p2, p4]: 1.0
-#         friend[p3, p2]: 1.0
-#         friend[p4, p2]: 1.0
+        friend[p1, p2]: 1.0
+        friend[p2, p1]: 1.0
+        friend[p2, p4]: 1.0
+        friend[p3, p2]: 1.0
+        friend[p4, p2]: 1.0
 
-#         stress[X, 0.3] :- person[X]
-#         influences[X, Y, 0.2] :- person[X] & person[Y]
+        stress[X, 0.3] :- person[X]
+        influences[X, Y, 0.2] :- person[X] & person[Y]
 
-#         smokes[X] :- stress[X]
-#         smokes[X] :- friend[X, Y] & influences[Y, X] & smokes[Y]
+        smokes[X] :- stress[X]
+        smokes[X] :- friend[X, Y] & influences[Y, X] & smokes[Y]
 
-#         asthma[X, 0.4] :- smokes[X]
+        asthma[X, 0.4] :- smokes[X]
 
-#         evidence(smokes[p2], True)
-#         evidence(influences[p4, p2], False)
-#         query(smokes[p1])
+        evidence(smokes[p2], True)
+        evidence(influences[p4, p2], False)
+        query(smokes[p1])
 
-#     assert prob(prog) == pytest.approx(0.5087719, abs=1e-4)
+    assert prob(prog) == pytest.approx(0.5087719, abs=1e-4)
 
 
 # ---------------------------------------------------------------------------
-# [BUG] 24. Smokers — alternate encoding (direct weighted recursive rule)
+# [OK] 24. Smokers — alternate encoding (direct weighted recursive rule, was BUG-2)
 # ---------------------------------------------------------------------------
 # ProbLog (advars_smokers_alt.pl):
 #   smokes(X) :- stress(X).
@@ -835,32 +833,30 @@ def test_non_derivable_propositional_returns_zero():
 #   evidence(smokes(2),true).
 #   query(smokes(1)).  % 0.49796
 #
-# BUG-2 — same cyclic recursion issue as test 23.
+# FIXED: BUG-2 — same cyclic recursion issue as test 23.
 
-# @pytest.mark.xfail(reason="Cyclic recursion: biconditional encoding admits non-minimal "
-#                            "stable models (BUG-2).  Gets 0.5153 instead of ProbLog's 0.4980.")
-# def test_smokers_alt_encoding():
-#     @Parser(language="plp")
-#     def prog():
-#         person[p1]: 1.0; person[p2]: 1.0; person[p3]: 1.0; person[p4]: 1.0
+def test_smokers_alt_encoding():
+    @Parser(language="plp")
+    def prog():
+        person[p1]: 1.0; person[p2]: 1.0; person[p3]: 1.0; person[p4]: 1.0
 
-#         friend[p1, p2]: 1.0
-#         friend[p2, p1]: 1.0
-#         friend[p2, p4]: 1.0
-#         friend[p3, p2]: 1.0
-#         friend[p4, p2]: 1.0
+        friend[p1, p2]: 1.0
+        friend[p2, p1]: 1.0
+        friend[p2, p4]: 1.0
+        friend[p3, p2]: 1.0
+        friend[p4, p2]: 1.0
 
-#         stress[X, 0.3] :- person[X]
+        stress[X, 0.3] :- person[X]
 
-#         smokes[X] :- stress[X]
-#         smokes[X, 0.2] :- friend[X, Y] & smokes[Y]
+        smokes[X] :- stress[X]
+        smokes[X, 0.2] :- friend[X, Y] & smokes[Y]
 
-#         asthma[X, 0.4] :- smokes[X]
+        asthma[X, 0.4] :- smokes[X]
 
-#         evidence(smokes[p2], True)
-#         query(smokes[p1])
+        evidence(smokes[p2], True)
+        query(smokes[p1])
 
-#     assert prob(prog) == pytest.approx(0.49795533, abs=1e-4)
+    assert prob(prog) == pytest.approx(0.49795533, abs=1e-4)
 
 
 # ---------------------------------------------------------------------------
@@ -1042,12 +1038,12 @@ def test_negated_query_workaround():
 # ===========================================================================
 # STATUS (32 programs / 31 executable tests):
 #
-#   [OK]      1–23, 16b, 29-workaround   (basic facts, BNs, ADs, NAF,
+#   [OK]      1–25, 16b, 29-workaround   (basic facts, BNs, ADs, NAF,
 #                                          evidence, first-order, wildcards,
 #                                          inhibition, intercausal, osteoporosis)
 #   [PARTIAL] 12 (multivalued AD — atom renaming required)
 #             27 (cards manual — doublecard blocked by LIM-1 + LIM-3)
-#   [BUG]     22–25  (graph, smokers ×2, disease spread — BUG-1)
+#   [BUG]     none (BUG-1 and BUG-2 fixed; smokers ×2 now pass)
 #   [NO]      26 (HMM), 28 (packing), 30 (non-ground query), 31 (dynamic prob)
 #
 # BUG-1 (tests 22–25) — fixpoint-init biconditional
@@ -1055,7 +1051,11 @@ def test_negated_query_workaround():
 #   initialisation statements emitted by PLPTransformer._make_fixpoint_loop
 #   (`head = False` at the start of the while block).  These contradict the
 #   correct rule biconditionals from visit_While, forcing all recursive heads
-#   to False.  Tracked in TODO.md.
+#   to False.  Fixed.
+#
+# BUG-2 (tests 23–24) — positive cycles encoded as `head <-> body` admitted
+#   non-minimal models.  Fixed by unrolling each recursive component to its
+#   least fixpoint (PLPTransformer._make_unrolled_scc).
 #
 # Language limitations (LIM-*):
 #   LIM-1  No arithmetic in rule bodies (`is/2`, `<`, `>`, `\==`).

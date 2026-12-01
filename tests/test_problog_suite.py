@@ -23,27 +23,14 @@ from tests.problog_translate import Unsupported, run, translate
 SUITE = Path(__file__).parent / "problog_suite"
 TOL = 1e-5
 
-_CYCLIC = ("BUG-2: recursion through a positive cycle is encoded as head <-> body, which "
-           "admits non-minimal models (see test_plp_problog.py, tests 23-24)")
-
-KNOWN_FAILURES = {
-    "problog/8_smokers_network.pl": _CYCLIC,
-    "problog/advars_smokers.pl": _CYCLIC,
-    "problog/advars_smokers_alt.pl": _CYCLIC,
-    "problog/smokers_or.pl": _CYCLIC,
-    "regress/chain_mixed.pl": _CYCLIC,
-    "regress/chain_source.pl": _CYCLIC,
-    "regress/chain_target.pl": _CYCLIC,
-}
-
-TOO_SLOW = {
-    "regress/certain_closure.pl": "transitive closure over a 64-atom cycle does not finish in 60s",
-}
-
+# program -> reason; each is a strict xfail
+KNOWN_FAILURES: dict[str, str] = {}
 
 # Correct, but slow: run with PROBLOG_SUITE_SLOW=1.
 SLOW = {
     "problog/generated.pl": "about 40s to compile",
+    "regress/chain_source.pl": "about 10s: unrolled closure over a cyclic graph",
+    "regress/chain_target.pl": "about 10s: unrolled closure over a cyclic graph",
 }
 
 
@@ -59,8 +46,6 @@ def _programs():
 @pytest.mark.parametrize("path", _programs())
 def test_problog_program(path):
     rel = str(path.relative_to(SUITE))
-    if rel in TOO_SLOW:
-        pytest.skip(TOO_SLOW[rel])
     if rel in SLOW and not os.environ.get("PROBLOG_SUITE_SLOW"):
         pytest.skip(f"slow ({SLOW[rel]}); set PROBLOG_SUITE_SLOW=1 to run")
     try:
