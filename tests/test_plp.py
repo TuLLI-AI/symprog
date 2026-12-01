@@ -803,3 +803,80 @@ def test_unbound_inequality_rejected():
         Parser(language="plp").parse(
             "def prog():\n    p[n1]: 0.5\n    q :- p[n1] & (X != n1)\n    query(q)\n"
         ).inference()
+
+
+# ---------------------------------------------------------------------------
+# Variables local to a negation: `~s[X]` with X bound nowhere else means
+# "no X has s(X)" (Prolog / ProbLog). Expected values are ProbLog 2.2.6's.
+# ---------------------------------------------------------------------------
+
+def _plp(lines):
+    return probs(Parser(language="plp").parse(
+        "def prog():\n" + "\n".join("    " + l for l in lines) + "\n"))
+
+
+@pytest.mark.parametrize("negation", ["~s[X]", "~s[_]"])
+def test_local_variable_under_negation(negation):
+    """Used to mean "some X lacks s(X)" (0.75)."""
+    got = _plp(["e[n1]: 1.0", "s[n2]: 0.5", "s[n3]: 0.5",
+                f"p :- e[n1] & {negation}", "query(p)"])
+    assert got == pytest.approx([0.25], abs=1e-6)
+
+
+def test_local_variable_first_order_head():
+    got = _plp(["e[n1]: 1.0", "s[n2]: 0.5", "s[n3]: 0.5",
+                "h[X] :- e[X] & ~s[Y]", "query(h[n1])"])
+    assert got == pytest.approx([0.25], abs=1e-6)
+
+
+def test_local_variable_next_to_head_variable():
+    """In `~r[X, _]`, X is bound by the head and `_` is local to the negation."""
+    got = _plp(["e[n1]: 1.0", "e[n2]: 1.0", "r[n1, a]: 0.5", "r[n1, b]: 0.5",
+                "h[X] :- e[X] & ~r[X, _]", "query(h[n1])", "query(h[n2])"])
+    assert got == pytest.approx([0.25, 1.0], abs=1e-6)
+
+
+def test_head_variable_only_under_negation():
+    """X ranges over all constants, not only those of s (h(n1) used to be 0)."""
+    got = _plp(["e[n1]: 1.0", "e[n2]: 1.0", "s[n2]: 0.5",
+                "h[X] :- ~s[X]", "query(h[n1])", "query(h[n2])"])
+    assert got == pytest.approx([1.0, 0.5], abs=1e-6)
+
+
+def test_variable_bound_outside_negation_is_not_local():
+    got = _plp(["e[n2]: 1.0", "e[n3]: 1.0", "s[n2]: 0.5", "s[n3]: 0.5",
+                "p :- e[X] & ~s[X]", "query(p)"])
+    assert got == pytest.approx([0.75], abs=1e-6)
+
+
+def test_nested_negation_local_variables():
+    """`\\+ (a(Y), \\+ b(Y, _))`: Y is local to the outer negation, `_` to the inner."""
+    got = _plp(["e[n1]: 1.0", "a[c1]: 0.5", "a[c2]: 0.5",
+                "b[c1, d1]: 0.5", "b[c1, d2]: 0.5", "b[c2, d1]: 0.5",
+                "p :- e[n1] & ~(a[Y] & ~b[Y, _])", "query(p)"])
+    assert got == pytest.approx([0.65625], abs=1e-6)
+
+
+def test_negation_with_local_variable_and_comparison():
+    """p(X) holds if a(X) and every other a(Y) has s(Y)."""
+    got = _plp(["a[c1]: 0.5", "a[c2]: 0.5", "s[c1]: 0.4",
+                "p[X] :- a[X] & ~(a[Y] & (Y != X) & ~s[Y])",
+                "query(p[c1])", "query(p[c2])"])
+    assert got == pytest.approx([0.25, 0.35], abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Probabilities must lie in [0, 1]
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("lines", [
+    ["a: 1.5", "query(a)"],
+    ["a: -0.2", "query(a)"],
+    ["b: 1.0", "a[1.5] :- b", "query(a)"],
+    ["b: 1.0", "a[1.5, False] :- b", "query(a)"],
+    ["b[n1]: 1.0", "a[X, 1.5] :- b[X]", "query(a[n1])"],
+    ["a[1.5] | b[0.1]", "query(a)"],
+])
+def test_probability_out_of_range_rejected(lines):
+    with pytest.raises(ValueError, match=r"must be a number in \[0, 1\]"):
+        _plp(lines)

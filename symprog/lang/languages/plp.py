@@ -199,13 +199,65 @@ class PLPGroundingTransformer(ast.NodeTransformer):
 
     @staticmethod
     def _merge_domains(positive, negative):
-        """Variable domains come from positive literals: a negated literal holds exactly
-        when its atom is *not* derivable, so it must not restrict the domain. Variables
-        that occur only in negated literals (unsafe in Prolog terms) keep the domain
-        their negated literals give them."""
-        for var, dom in negative.items():
-            positive.setdefault(var, dom)
+        """Variable domains come from positive literals only. A variable that occurs only
+        in negated literals is either a head variable (ranging over all constants) or
+        local to its negation, where `_expand_local_negations` quantifies it."""
         return positive
+
+    def _positive_vars(self, node):
+        """Variables bound by the atoms of `node` that are under no negation at all.
+        (An atom under `~~` is positive in polarity, but it binds nothing: Prolog runs
+        it inside the negation.)"""
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.Invert, ast.Not)):
+            return set()
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            _, args = self._parse_subscript(node)
+            return {a for a in args if self._is_variable(a)}
+        out = set()
+        for child in ast.iter_child_nodes(node):
+            out |= self._positive_vars(child)
+        return out
+
+    def _vars(self, node):
+        return {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and self._is_variable(n.id)}
+
+    def _expand_local_negations(self, node, bound):
+        """Quantify the variables local to each negation inside it, as Prolog does.
+
+        In `p :- e[n1] & ~s[X]`, X is bound by nothing outside the negation, so the
+        literal means "no X has s(X)": it becomes `~(s[c1] | s[c2] | ...)` over the
+        groundings of s, not one rule per X (which would mean "some X lacks s(X)").
+        `bound` holds the variables bound outside: head variables and those of
+        positive literals. Nested negations quantify their own local variables.
+        """
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.Invert, ast.Not)):
+            inner = node.operand
+            local = (self._vars(inner) - bound) & self._positive_vars(inner)
+            inner = self._expand_local_negations(inner, bound | local)
+            if not local:
+                return ast.UnaryOp(op=node.op, operand=inner)
+            domains = self._get_variable_domains(inner)
+            domains = {v: domains.get(v, set()) for v in local}
+            disjuncts = [
+                self._substitute_node(inner, subst, partial=True)
+                for subst in self._enumerate_substitutions(domains)
+            ]
+            if not disjuncts:
+                return ast.Constant(True)   # nothing can match: the negation holds
+            either = disjuncts[0]
+            for d in disjuncts[1:]:
+                either = ast.BinOp(left=either, op=ast.BitOr(), right=d)
+            return ast.UnaryOp(op=node.op, operand=either)
+        if isinstance(node, (ast.BinOp, ast.BoolOp, ast.UnaryOp)):
+            for field, value in ast.iter_fields(node):
+                if isinstance(value, ast.AST):
+                    setattr(node, field, self._expand_local_negations(value, bound))
+                elif isinstance(value, list):
+                    setattr(node, field, [
+                        self._expand_local_negations(v, bound) if isinstance(v, ast.AST) else v
+                        for v in value
+                    ])
+        return node
 
     def _get_variable_domains(self, body_node):
         positive, negative = {}, {}
@@ -226,8 +278,11 @@ class PLPGroundingTransformer(ast.NodeTransformer):
     def _ground_name(self, pred, args):
         return f"{pred}__{'__'.join(str(a) for a in args)}"
 
-    def _substitute_node(self, node, substitution):
+    def _substitute_node(self, node, substitution, partial=False):
+        """Substitute and ground `node`. With `partial`, variables may stay unbound."""
         result = _PLPSubstituter(substitution, self).visit(copy.deepcopy(node))
+        if partial:
+            return result
         for child in ast.walk(result):
             if _is_term_comparison(child):
                 raise ValueError(
@@ -459,7 +514,7 @@ class PLPGroundingTransformer(ast.NodeTransformer):
                     atom = (pred, ground_head_args)
                     if atom in derivable:
                         continue
-                    ground_body = self._substitute_node(body, subst)
+                    ground_body = self._substitute_node(body, subst, partial=True)
                     if self._body_is_derivable(ground_body, derivable_names):
                         derivable.add(atom)
                         gname = self._ground_name(pred, list(ground_head_args))
@@ -495,6 +550,7 @@ class PLPGroundingTransformer(ast.NodeTransformer):
                 self._body_has_subscripts(node.annotation) or has_comparison
             ):
                 body, inequalities = self._extract_inequalities(node.annotation)
+                body = self._expand_local_negations(body, self._positive_vars(body))
                 var_domains = self._get_variable_domains(body)
                 self._check_inequalities_bound(inequalities, var_domains)
                 if not var_domains:
@@ -542,6 +598,8 @@ class PLPGroundingTransformer(ast.NodeTransformer):
 
         # a rule over a relational head, ground (`h[a, 0.3] :- b`) or first order
         body, inequalities = self._extract_inequalities(node.annotation)
+        head_vars = {a for a in head_args if self._is_variable(a)}
+        body = self._expand_local_negations(body, head_vars | self._positive_vars(body))
         var_domains = self._get_variable_domains(body)
         for v in head_args:
             if self._is_variable(v) and v not in var_domains:
@@ -781,6 +839,11 @@ class _PLPSubstituter(ast.NodeTransformer):
             return node
         left, right = self._term_value(node.left), self._term_value(node.comparators[0])
         if left is None or right is None:
+            # substitute the bound side; the other is bound later (e.g. by the head)
+            if left is not None:
+                node.left = ast.Name(id=left, ctx=ast.Load())
+            if right is not None:
+                node.comparators = [ast.Name(id=right, ctx=ast.Load())]
             return node
         return ast.Constant((left == right) == isinstance(node.ops[0], ast.Eq))
 
@@ -801,8 +864,14 @@ class _PLPSubstituter(ast.NodeTransformer):
             else:
                 ground_args.append(arg)
 
-        # Don't rewrite if any variable is still unresolved
+        # Some variable still unresolved: substitute the bound ones, keep the atom
         if any(self.grounding._is_variable(a) for a in ground_args):
+            elts = [
+                ast.Name(id=a, ctx=ast.Load()) if isinstance(a, str)
+                else a if isinstance(a, ast.AST) else ast.Constant(a)
+                for a in ground_args
+            ]
+            node.slice = elts[0] if len(elts) == 1 else ast.Tuple(elts=elts, ctx=ast.Load())
             return node
 
         # Only rewrite known predicates — avoids clobbering unrelated subscript expressions
@@ -1017,6 +1086,7 @@ class PLPTransformer(ast.NodeTransformer):
         return node
     
     def _add_rule(self, head_name, weight, body_expr):
+        self._check_weight(head_name, weight)
         if weight is not None:
             idx = self._weight_counter.get(head_name, 0)
             self._weight_counter[head_name] = idx + 1
@@ -1036,6 +1106,7 @@ class PLPTransformer(ast.NodeTransformer):
         self.rules[head_name].append(body_expr)
 
     def _add_neg_rule(self, head_name, body_expr, weight=None):
+        self._check_weight(head_name, weight)
         if weight is not None:
             idx = self._weight_counter.get(head_name, 0)
             self._weight_counter[head_name] = idx + 1
@@ -1089,7 +1160,7 @@ class PLPTransformer(ast.NodeTransformer):
             self.fact_weights[name] = weight
             self.variable_weights[name] = weight  # type: ignore
             self._ad_variables.add(name)
-            assert isinstance(weight, (int, float)) and 0.0 <= weight <= 1.0, f"Invalid weight {weight} for {name} in annotated disjunction"
+            self._check_weight(name, weight)
             prob_sum += weight
 
         _WEIGHT_TOL = 1e-9
@@ -1133,7 +1204,15 @@ class PLPTransformer(ast.NodeTransformer):
             return self._is_annotated_disjunction(node.left) and self._is_annotated_disjunction(node.right)
         return False
 
+    @staticmethod
+    def _check_weight(name, weight):
+        if weight is None:
+            return
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not 0.0 <= weight <= 1.0:
+            raise ValueError(f"Probability of {name} must be a number in [0, 1], got {weight!r}")
+
     def _add_fact(self, name, weight):
+        self._check_weight(name, weight)
         self._fact_occurrences.setdefault(name, []).append(weight)
         self.fact_weights[name] = weight
         self.variable_weights[name] = weight  # type: ignore
