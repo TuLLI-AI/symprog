@@ -420,3 +420,114 @@ def _structural_sufficiency(weights):
 def test_structural_sufficiency_closed_form(weights):
     program, expected = _structural_sufficiency(weights)
     assert probs(program) == pytest.approx(expected, abs=1e-5)
+
+
+# ---------------------------------------------------------------------------
+# Programs without rules, repeated facts, and queries against evidence
+# (found by the ProbLog compatibility suite, tests/test_problog_suite.py)
+# ---------------------------------------------------------------------------
+
+def test_facts_only_program():
+    """A program with no rules has no formulas; it used to crash with IndexError."""
+    @Parser(language="plp")
+    def prog():
+        a: 0.3
+        b: 0.5
+        query(a)
+        query(b)
+
+    assert probs(prog) == pytest.approx([0.3, 0.5], abs=1e-6)
+
+
+def test_facts_only_program_with_evidence():
+    @Parser(language="plp")
+    def prog():
+        a: 0.3
+        b: 0.5
+        evidence(a, True)
+        query(b)
+
+    assert probs(prog) == pytest.approx([0.5], abs=1e-6)
+
+
+def test_repeated_fact_is_noisy_or():
+    """ProbLog 00_trivial_duplicate.pl: two facts for p(1) are independent causes."""
+    @Parser(language="plp")
+    def prog():
+        p[n1]: 0.3
+        p[n2]: 0.2
+        p[n1]: 0.6
+        query(p[n1])
+        query(p[n2])
+
+    assert probs(prog) == pytest.approx([1 - 0.7 * 0.4, 0.2], abs=1e-6)
+
+
+def test_fact_and_first_order_rule_same_atom():
+    """ProbLog tc_1.pl: stressed(1) is both a fact and derived by a rule."""
+    @Parser(language="plp")
+    def prog():
+        stressed[n1]: 0.2
+        stressed[X, 0.2] :- person[X]
+        person[n1]: 1.0
+        person[n2]: 1.0
+        query(stressed[n1])
+        query(stressed[n2])
+
+    assert probs(prog) == pytest.approx([0.36, 0.2], abs=1e-6)
+
+
+def test_fact_and_rule_same_atom_with_evidence():
+    """ProbLog tc_2.pl."""
+    @Parser(language="plp")
+    def prog():
+        r[0.2] :- a
+        h[0.2] :- r
+        a: 0.2
+        r: 0.2
+        evidence(h, True)
+        query(a)
+
+    assert probs(prog) == pytest.approx([0.3103448275862069], abs=1e-6)
+
+
+def test_certain_and_probabilistic_fact():
+    """`b.` and `0.3::b.` together make b certain."""
+    @Parser(language="plp")
+    def prog():
+        b: 0.3
+        b: 1.0
+        c :- b
+        query(c)
+
+    assert probs(prog) == pytest.approx([1.0], abs=1e-6)
+
+
+@pytest.mark.parametrize("truth, expected", [(False, 0.0), (True, 1.0)])
+def test_query_against_evidence_on_fact(truth, expected):
+    """Querying an atom observed false gives 0 (it used to give 1)."""
+    prog = Parser(language="plp").parse(
+        f"def prog():\n    b: 0.2\n    evidence(b, {truth})\n    query(b)\n"
+    )
+    assert probs(prog) == pytest.approx([expected], abs=1e-6)
+
+
+def test_query_against_evidence_on_rule_head():
+    """tddlog regress/facts_evidence.pl: k is observed false and queried."""
+    @Parser(language="plp")
+    def prog():
+        a: 0.3
+        a: 0.4
+        b: 0.5
+        k: 0.2
+        k: 0.5
+        c :- a & b
+        c :- ~a
+        c :- k
+        evidence(c, True)
+        evidence(k, False)
+        query(a)
+        query(b)
+        query(k)
+
+    assert probs(prog) == pytest.approx([0.29 / 0.71, 0.5 / 0.71, 0.0], abs=1e-6)

@@ -873,6 +873,7 @@ class PLPTransformer(ast.NodeTransformer):
         self.evidence = {}
         self._ad_variables = set()
         self._categorical_groups = []  # [["a", "b", "c"], ...] — AD groups
+        self._fact_occurrences = {}  # {"b": [0.3, 0.6]} — one weight per fact statement
 
     def _parse_head(self, node):
         """Returns (name, weight, inhibitory).
@@ -1037,6 +1038,31 @@ class PLPTransformer(ast.NodeTransformer):
             return self._is_annotated_disjunction(node.left) and self._is_annotated_disjunction(node.right)
         return False
 
+    def _add_fact(self, name, weight):
+        self._fact_occurrences.setdefault(name, []).append(weight)
+        self.fact_weights[name] = weight
+        self.variable_weights[name] = weight  # type: ignore
+
+    def _split_shared_facts(self):
+        """Give every fact statement its own independent choice, as in ProbLog.
+
+        An atom stated as a fact more than once (``0.3::a. 0.6::a.``), or stated as a
+        fact and also derived by rules, becomes a rule head with one fresh fact per
+        statement, ``a :- a__f0``, ``a :- a__f1``, so its causes combine by noisy-or
+        instead of the last statement overwriting the others.
+        """
+        heads = set(self.rules) | set(self.neg_rules)
+        for name, weights in self._fact_occurrences.items():
+            if name in self._ad_variables or (len(weights) < 2 and name not in heads):
+                continue
+            del self.fact_weights[name]
+            self.variable_weights.pop(name, None)
+            for k, weight in enumerate(weights):
+                fact = f"{name}__f{k}"
+                self.fact_weights[fact] = weight
+                self.variable_weights[fact] = weight
+                self._add_rule(name, None, ast.Name(id=fact, ctx=ast.Load()))
+
     def _process_stmt(self, stmt):
         """Process a single statement, collecting into self state."""
         # rule: a :- (b & c) or a[0.8] :- b, a:0.8 (a weighted fact without a body)
@@ -1046,8 +1072,7 @@ class PLPTransformer(ast.NodeTransformer):
             ### weighted fact, no body (annotation is a numeric literal or fraction like 1/9)
             ann_weight = _eval_weight(stmt.annotation)
             if ann_weight is not None:
-                self.fact_weights[head_name] = ann_weight
-                self.variable_weights[head_name] = ann_weight
+                self._add_fact(head_name, ann_weight)
                 return None
 
             body = self._strip_usub(stmt.annotation)  # strip USub
@@ -1083,14 +1108,12 @@ class PLPTransformer(ast.NodeTransformer):
             # weighted fact: b[0.9]
             if isinstance(val, ast.Subscript):
                 name, weight, _ = self._parse_head(val)
-                self.fact_weights[name] = weight
-                self.variable_weights[name] = weight  # type: ignore
+                self._add_fact(name, weight)
                 return None
 
             # bare fact: b  (always true)
             if isinstance(val, ast.Name):
-                self.fact_weights[val.id] = 1.0
-                self.variable_weights[val.id] = 1.0
+                self._add_fact(val.id, 1.0)
                 return None
                 # )
 
@@ -1387,6 +1410,7 @@ class PLPTransformer(ast.NodeTransformer):
                 else:
                     first_pass_stmts.append(result)
 
+        self._split_shared_facts()
         new_body = []
 
         ## all fact samplers (including AD variables), with evidence baked in
@@ -1585,6 +1609,12 @@ class PLPLanguage(ASTModelingLanguage):
         semantics.visit(tree)
 
         ## add formulas (biconditionals from rules + exactly-one from ADs)
-        solver.add(semantics.formulas)
+        formulas = semantics.formulas
+        if not formulas and vars:
+            ## a program of facts alone has no constraints: add a tautology so the
+            ## solver still has a formula to build over
+            sym = mapper.Symbol(sorted(vars)[0], return_val=True)
+            formulas = [mapper.Or(sym, mapper.Not(sym))]
+        solver.add(formulas)
         
         return solver
