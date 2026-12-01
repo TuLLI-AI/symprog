@@ -1754,6 +1754,11 @@ class PLPTransformer(ast.NodeTransformer):
         while changed:
             changed = self._close_world_rules(self.rules, new_body)
             changed = self._close_world_rules(self.neg_rules, new_body) or changed
+        # an atom with inhibitors but no rule that can make it true is false: its
+        # inhibitors are irrelevant
+        for head in list(self.neg_rules):
+            if head not in self.rules:
+                del self.neg_rules[head]
 
         surviving = set(self.fact_weights) | set(self.clause_weights) | set(self.rules)
         for name in sorted(all_heads - surviving):
@@ -1773,6 +1778,16 @@ class PLPTransformer(ast.NodeTransformer):
             else:
                 new_body.append(self._make_simple_assignment(scc[0]))
         
+        ## evidence on an atom nothing defines: observing it false is trivially true (drop
+        ## it), observing it true is impossible
+        defined = set(self.fact_weights) | set(self.clause_weights) | set(self.rules)
+        for name, truth in list(self.evidence.items()):
+            if name in defined:
+                continue
+            if truth:
+                raise ValueError(f"Evidence `{name}` is true, but no fact or rule can derive it")
+            del self.evidence[name]
+
         ## make evidence into assertions 
         for name, truth in self.evidence.items():
             if name not in self.fact_weights:

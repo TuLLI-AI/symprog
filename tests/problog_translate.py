@@ -658,9 +658,14 @@ class Translator:
         return self.ground_name(term)
 
 
-def translate(src: str, name: str = "problog_program") -> Translation:
-    """Translate a ProbLog program, querying the atoms of its expected outcomes."""
-    expected = expected_outcomes(src)
+def translate(src: str, name: str = "problog_program",
+              queries: list[str] | None = None) -> Translation:
+    """Translate a ProbLog program, querying the atoms of its expected outcomes, or
+    `queries` (ProbLog terms) when given (their expected probabilities are then NaN)."""
+    if queries is not None:
+        expected = [(q, float("nan")) for q in queries]
+    else:
+        expected = expected_outcomes(src)
     if not expected:
         raise Unsupported("no expected outcome")
     if re.search(r"\w<\w+>|\)\s*=>", src):

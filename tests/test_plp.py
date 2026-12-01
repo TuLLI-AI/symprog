@@ -951,3 +951,32 @@ def test_weighted_propositional_head_with_relational_body():
                 "c[False] :- p[n2]", "c :- p[n1]", "query(a)", "query(b)", "query(c)"])
     # b: one clause instance per X, each 0.5 -> noisy-or over p(n1), p(n2)
     assert got == pytest.approx([0.3, 1 - (1 - 0.3) * (1 - 0.25), 0.6 * 0.5], abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Found by differential testing against ProbLog (tests/problog_fuzz.py)
+# ---------------------------------------------------------------------------
+
+def test_atom_with_only_inhibitors_is_false():
+    """`d[0.4, False] :- b` with no rule for d: d is false (it used to raise KeyError)."""
+    got = _plp(["b: 0.5", "c: 0.5", "d[0.4, False] :- b", "e :- c & ~d", "query(d)", "query(e)"])
+    assert got == pytest.approx([0.0, 0.5], abs=1e-6)
+
+
+def test_first_order_atom_with_only_inhibitors_is_false():
+    got = _plp(["b[n1]: 0.5", "d[X, 0.4, False] :- b[X]", "e[X] :- b[X] & ~d[X]",
+                "query(e[n1])"])
+    assert got == pytest.approx([0.5], abs=1e-6)
+
+
+def test_false_evidence_on_underivable_atom_is_ignored():
+    """Evidence that an atom nothing derives is false holds trivially (it used to raise
+    'Unknown circuit variable')."""
+    got = _plp(["b[n1]: 0.5", "d[X] :- b[X] & c[X]", "evidence(d[n1], False)",
+                "evidence(zzz, False)", "query(b[n1])"])
+    assert got == pytest.approx([0.5], abs=1e-6)
+
+
+def test_true_evidence_on_underivable_atom_rejected():
+    with pytest.raises(ValueError, match="no fact or rule can derive it"):
+        _plp(["b[n1]: 0.5", "d[X] :- b[X] & c[X]", "evidence(d[n1], True)", "query(b[n1])"])
