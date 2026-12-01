@@ -715,8 +715,8 @@ def test_relational_ad_atom_with_fact_and_rule():
     assert probs(prog) == pytest.approx([1 - 0.7 * 0.5, 1 - 0.6 * 0.8], abs=1e-6)
 
 
-def test_first_order_annotated_disjunction_rejected():
-    with pytest.raises(ValueError, match="First-order annotated disjunctions"):
+def test_first_order_annotated_disjunction_without_body_rejected():
+    with pytest.raises(ValueError, match="without a body"):
         Parser(language="plp").parse(
             "def prog():\n    n[a]: 1.0\n    p[X, 0.3] | q[X, 0.7]\n    query(p[a])\n"
         ).inference()
@@ -880,3 +880,74 @@ def test_negation_with_local_variable_and_comparison():
 def test_probability_out_of_range_rejected(lines):
     with pytest.raises(ValueError, match=r"must be a number in \[0, 1\]"):
         _plp(lines)
+
+
+# ---------------------------------------------------------------------------
+# Annotated disjunctions with a body: `h1[..., w1] | h2[..., w2] <= body`
+# (ProbLog `w1::h1; w2::h2 :- body`). Expected values are ProbLog 2.2.6's.
+# ---------------------------------------------------------------------------
+
+def test_first_order_ad_choice_per_grounding():
+    """Each X makes its own choice: a(n1) and a(n2) are independent."""
+    got = _plp(["c[n1]: 1.0", "c[n2]: 1.0", "a[X, 0.3] | b[X, 0.7] <= c[X]",
+                "x :- a[n1] & a[n2]", "query(a[n1])", "query(x)"])
+    assert got == pytest.approx([0.3, 0.09], abs=1e-6)
+
+
+def test_first_order_ad_body_only_variable():
+    """As in ProbLog, each ground instance of the clause (over Y too) chooses independently."""
+    got = _plp(["c[n1, n1]: 1.0", "c[n1, n2]: 1.0", "a[X, 0.5] | b[X, 0.5] <= c[X, Y]",
+                "query(a[n1])", "query(b[n1])"])
+    assert got == pytest.approx([0.75, 0.75], abs=1e-6)
+
+
+def test_first_order_ad_heads_exclusive():
+    got = _plp(["c[n1]: 1.0", "a[X, 0.3] | b[X, 0.7] <= c[X]",
+                "both :- a[n1] & b[n1]", "query(both)"])
+    assert got == pytest.approx([0.0], abs=1e-6)
+
+
+def test_first_order_ad_probabilistic_body():
+    got = _plp(["c[n1]: 0.6", "a[X, 0.3] | b[X, 0.5] <= c[X]", "query(a[n1])", "query(b[n1])"])
+    assert got == pytest.approx([0.18, 0.3], abs=1e-6)
+
+
+def test_first_order_ad_with_other_cause():
+    got = _plp(["c[n1]: 1.0", "a[X, 0.3] | b[X, 0.7] <= c[X]", "a[n1]: 0.5", "query(a[n1])"])
+    assert got == pytest.approx([0.65], abs=1e-6)
+
+
+def test_first_order_ad_with_evidence():
+    got = _plp(["c[n1]: 0.5", "a[X, 0.3] | b[X, 0.6] <= c[X]", "evidence(b[n1], False)",
+                "query(a[n1])", "query(c[n1])"])
+    assert got == pytest.approx([0.15 / 0.7, 0.2 / 0.7], abs=1e-6)
+
+
+def test_chained_first_order_ads():
+    got = _plp(["s[n1]: 1.0", "t[X, 0.4] | u[X, 0.6] <= s[X]", "v[X, 0.5] | w[X, 0.5] <= t[X]",
+                "query(v[n1])"])
+    assert got == pytest.approx([0.2], abs=1e-6)
+
+
+def test_propositional_ad_with_body():
+    got = _plp(["c: 0.6", "x[0.3] | y[0.5] <= c", "query(x)", "query(y)"])
+    assert got == pytest.approx([0.18, 0.3], abs=1e-6)
+
+
+def test_first_order_ad_with_negation_in_body():
+    got = _plp(["c[n1]: 1.0", "c[n2]: 1.0", "d[n2]: 0.5",
+                "a[X, 0.4] | b[X, 0.6] <= c[X] & ~d[X]", "query(a[n1])", "query(a[n2])"])
+    assert got == pytest.approx([0.4, 0.2], abs=1e-6)
+
+
+def test_ad_head_without_probability_rejected():
+    with pytest.raises(ValueError, match="needs a probability"):
+        _plp(["c[n1]: 1.0", "a[X] | b[X, 0.7] <= c[X]", "query(a[n1])"])
+
+
+def test_weighted_propositional_head_with_relational_body():
+    """`a[0.5] :- p[n1]`: the body used to stay ungrounded (read as false)."""
+    got = _plp(["p[n1]: 0.6", "p[n2]: 0.5", "a[0.5] :- p[n1]", "b[0.5] :- p[X]",
+                "c[False] :- p[n2]", "c :- p[n1]", "query(a)", "query(b)", "query(c)"])
+    # b: one clause instance per X, each 0.5 -> noisy-or over p(n1), p(n2)
+    assert got == pytest.approx([0.3, 1 - (1 - 0.3) * (1 - 0.25), 0.6 * 0.5], abs=1e-6)

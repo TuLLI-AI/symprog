@@ -318,7 +318,7 @@ def test_ad_uniform_9():
 
 
 # ---------------------------------------------------------------------------
-# [PARTIAL] 12. Multi-valued variable via AD — earthquake severity
+# [OK] 12. Multi-valued variable via AD — earthquake severity (was PARTIAL)
 # ---------------------------------------------------------------------------
 # ProbLog (02_bayes.html example 4):
 #   0.01::earthquake(heavy); 0.19::earthquake(mild); 0.8::earthquake(none).
@@ -329,10 +329,9 @@ def test_ad_uniform_9():
 #   0.30::alarm :- \+burglary, earthquake(heavy).
 #   query(alarm).
 #
-# PARTIAL — ProbLog allows parameterised AD atoms (`earthquake(heavy)` etc.).
-# This language only supports plain-Name AD atoms, so the earthquake states
-# must be renamed.  The logic is otherwise identical.
-# (LIM-3: _parse_head does not accept nested subscripts in AD position.)
+# FIXED (LIM-3): AD atoms may now have arguments, `earthquake[heavy, 0.01] | ...`,
+# as in test_earthquake_multivalued_ad_parameterised. The renamed-atom version
+# below still works.
 
 def test_earthquake_multivalued_ad():
     @Parser(language="plp")
@@ -352,6 +351,23 @@ def test_earthquake_multivalued_ad():
     #   b=T (0.7): 0.01*0.90 + 0.19*0.85 + 0.80*0.80 = 0.009+0.1615+0.64 = 0.8105
     #   b=F (0.3): 0.01*0.30 + 0.19*0.10 + 0.80*0     = 0.003+0.019     = 0.022
     #   P(alarm) = 0.7*0.8105 + 0.3*0.022 = 0.56735 + 0.0066 = 0.57395
+    assert prob(prog) == pytest.approx(0.57395, abs=1e-4)
+
+
+def test_earthquake_multivalued_ad_parameterised():
+    @Parser(language="plp")
+    def prog():
+        burglary: 0.7
+        earthquake[heavy, 0.01] | earthquake[mild, 0.19] | earthquake[none, 0.8]
+
+        alarm[0.90] :- burglary & earthquake[heavy]
+        alarm[0.85] :- burglary & earthquake[mild]
+        alarm[0.80] :- burglary & earthquake[none]
+        alarm[0.10] :- ~burglary & earthquake[mild]
+        alarm[0.30] :- ~burglary & earthquake[heavy]
+
+        query(alarm)
+
     assert prob(prog) == pytest.approx(0.57395, abs=1e-4)
 
 
@@ -1060,8 +1076,10 @@ def test_negated_query_workaround():
 # Language limitations (LIM-*):
 #   LIM-1  No arithmetic in rule bodies (`is/2`, `<`, `>`, `\==`).
 #          Blocks: HMMs, temporal models, packing, cycle guard, C1<C2.
-#   LIM-2  No first-order ADs with a body guard (`H1[p];H2[p] <- cond`).
-#   LIM-3  Multi-argument parameterised AD heads — _parse_head rejects nested subscripts.
+#   LIM-2  FIXED: ADs with a body, ground or first order, are written
+#          `h1[X, 0.3] | h2[X, 0.7] <= body[X]` (ProbLog `0.3::h1(X); 0.7::h2(X) :- body(X)`).
+#          A first-order AD still needs a body binding its variables.
+#   LIM-3  FIXED: AD atoms may have arguments, `p[n1, 0.3] | p[n2, 0.4]`.
 #   LIM-4  FIXED: wildcard `_` now works in both rule bodies and query() calls.
 #          `query(pred[_])` expands to one ground query per domain element and
 #          returns a list of SolverOut objects.

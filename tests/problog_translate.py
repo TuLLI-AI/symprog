@@ -5,8 +5,6 @@ Only the fragment of ProbLog that plp can express is translated; anything else r
 translation is meant to be a plain syntax mapping, with a few documented desugarings
 recorded in `Translation.desugared`:
 
-  ad_body       ``p1::h1; p2::h2 :- b`` (ground) becomes a fresh annotated disjunction
-                over choice atoms plus one rule per head.
   negated_query ``query(\\+a)`` becomes an auxiliary rule ``q :- ~a`` that is queried.
   query_expand  queries are taken from the expected outcomes, so a non-ground
                 ``query(a(X))`` becomes one query per ground atom listed there.
@@ -612,19 +610,13 @@ class Translator:
             if negated:
                 raise Unsupported("negated heads in annotated disjunctions", show(d))
             heads.append((atom, 1.0 if weight is None else weight))
-        if not all(_is_ground(a) for a, _ in heads):
-            raise Unsupported("first-order annotated disjunctions",
-                              "; ".join(show(a) for a, _ in heads))
+        ad = " | ".join(self._weighted_atom(a, w) for a, w in heads)
         if body is None:
-            self.lines.append(" | ".join(self._weighted_atom(a, w) for a, w in heads))
+            if not all(_is_ground(a) for a, _ in heads):
+                raise Unsupported("non-ground facts", "annotated disjunction without a body: " + ad)
+            self.lines.append(ad)
             return
-        if any(v for v in re.findall(r"\b[A-Z]\w*", body)):
-            raise Unsupported("first-order annotated disjunctions", body)
-        self.desugared.add("ad_body")
-        choices = [self.fresh("ad_choice") for _ in heads]
-        self.lines.append(" | ".join(f"{c}[{w!r}]" for c, (_, w) in zip(choices, heads)))
-        for c, (atom, _) in zip(choices, heads):
-            self.lines.append(f"{self.goal(atom)} :- {body} & {c}")
+        self.lines.append(f"{ad} <= {body}")
 
     def _weighted_atom(self, term, weight: float) -> str:
         """`p[a, b, w]`, or `p[w]` for an atom without arguments."""

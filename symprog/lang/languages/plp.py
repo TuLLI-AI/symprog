@@ -91,6 +91,7 @@ class PLPGroundingTransformer(ast.NodeTransformer):
         self._base_predicates = set()
         self._ground_atoms = set()
         self._derivable_names: set | None = None  # set once forward-chaining runs
+        self._ad_rule_counter = 0  # numbers the ground instances of AD rules
 
     def _is_variable(self, name):
         return isinstance(name, str) and name[0].isupper()
@@ -477,6 +478,100 @@ class PLPGroundingTransformer(ast.NodeTransformer):
             return None, None
         return pred, args
 
+    def _derivation_rules(self, stmt):
+        """The `(pred, head_args, body)` rules a statement derives atoms by: one for a
+        relational rule (none for an inhibitory one), one per relational head of an AD rule."""
+        ad_rule = self._ad_rule_parts(stmt)
+        if ad_rule is not None:
+            heads, body = ad_rule
+            return [(pred, args, body) for pred, args, _ in heads if args]
+        pred, head_args = self._head_args_from_fo_stmt(stmt)
+        if pred is None or head_args is None:
+            return []
+        return [(pred, head_args, stmt.annotation)]
+
+    @staticmethod
+    def _flatten_or(node):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return PLPGroundingTransformer._flatten_or(node.left) + PLPGroundingTransformer._flatten_or(node.right)
+        return [node]
+
+    def _ad_rule_parts(self, stmt):
+        """`h1[..., w1] | h2[..., w2] <= body` → `([(pred, args, weight), ...], body)`, else None.
+
+        An annotated disjunction with a body, ProbLog's `w1::h1; w2::h2 :- body`. (`:-`
+        cannot follow a `|` expression in Python syntax, so the body is written after `<=`.)
+        """
+        if not isinstance(stmt, ast.Expr):
+            return None
+        v = stmt.value
+        if not (isinstance(v, ast.Compare) and len(v.ops) == 1 and isinstance(v.ops[0], ast.LtE)):
+            return None
+        if not self._is_disjunction_of_heads(v.left) and not isinstance(v.left, ast.Subscript):
+            return None
+        heads = []
+        for h in self._flatten_or(v.left):
+            pred, args, weight, negated = self._split_head(h)
+            if negated:
+                raise ValueError(f"Inhibitory head in an annotated disjunction: {ast.unparse(h)}")
+            if weight is None:
+                raise ValueError(f"Head of an annotated disjunction needs a probability: {ast.unparse(h)}")
+            heads.append((pred, args, weight))
+        return heads, v.comparators[0]
+
+    def _ground_ad_rule(self, heads, body_raw):
+        """Ground `w1::h1; w2::h2 :- body`: each ground instance of the clause (over all
+        its variables, as in ProbLog) is an independent choice among its heads, written as
+        a fresh AD over choice atoms plus one rule per head:
+
+            h1__adr<n>[w1] | h2__adr<n>[w2]
+            h1 :- body & h1__adr<n>
+            h2 :- body & h2__adr<n>
+        """
+        body, inequalities = self._extract_inequalities(body_raw)
+        head_vars = {a for _, args, _ in heads for a in args if self._is_variable(a)}
+        body = self._expand_local_negations(body, head_vars | self._positive_vars(body))
+        var_domains = self._get_variable_domains(body)
+        for v in head_vars:
+            if v not in var_domains:
+                var_domains[v] = set(self.constants)
+        self._check_inequalities_bound(inequalities, var_domains)
+
+        out = []
+        for substitution in self._enumerate_substitutions(var_domains):
+            if not self._satisfies_inequalities(substitution, inequalities):
+                continue
+            ground_heads = []
+            for pred, args, weight in heads:
+                gargs = [substitution.get(a, a) for a in args]
+                ground_heads.append((pred, gargs, self._ground_name(pred, gargs) if args else pred, weight))
+            relational = [g for pred, gargs, g, _ in ground_heads if gargs]
+            if (self._derivable_names is not None and relational
+                    and not any(g in self._derivable_names for g in relational)):
+                continue  # the body cannot hold
+            for pred, gargs, _, _ in ground_heads:
+                for i, arg in enumerate(gargs):
+                    self.predicate_domains.setdefault(pred, {}).setdefault(i, set()).add(arg)
+            ground_body = self._substitute_node(body, substitution)
+            n = self._ad_rule_counter
+            self._ad_rule_counter += 1
+            choices = [f"{g}__adr{n}" for _, _, g, _ in ground_heads]
+            ad = None
+            for choice, (_, _, _, weight) in zip(choices, ground_heads):
+                atom = ast.Subscript(value=ast.Name(id=choice, ctx=ast.Load()),
+                                     slice=ast.Constant(weight), ctx=ast.Load())
+                ad = atom if ad is None else ast.BinOp(left=ad, op=ast.BitOr(), right=atom)
+            out.append(ast.Expr(value=ad))
+            for choice, (_, _, g, _) in zip(choices, ground_heads):
+                out.append(ast.AnnAssign(
+                    target=ast.Name(id=g, ctx=ast.Store()),
+                    annotation=ast.BinOp(left=copy.deepcopy(ground_body), op=ast.BitAnd(),
+                                         right=ast.Name(id=choice, ctx=ast.Load())),
+                    value=None,
+                    simple=1,
+                ))
+        return out
+
     def _compute_derivable(self, fo_stmts: list) -> set:
         """Forward-chain from explicitly declared facts to find all derivable ground atoms.
 
@@ -489,14 +584,11 @@ class PLPGroundingTransformer(ast.NodeTransformer):
             self._ground_name(p, list(a)) for p, a in derivable
         }
 
+        rules = [rule for stmt in fo_stmts for rule in self._derivation_rules(stmt)]
         changed = True
         while changed:
             changed = False
-            for stmt in fo_stmts:
-                pred, head_args = self._head_args_from_fo_stmt(stmt)
-                if pred is None or head_args is None:
-                    continue
-                body_raw = stmt.annotation
+            for pred, head_args, body_raw in rules:
                 body, inequalities = self._extract_inequalities(body_raw)
 
                 # Variable domains restricted to currently derivable atoms
@@ -533,45 +625,57 @@ class PLPGroundingTransformer(ast.NodeTransformer):
         return False
 
     def _has_subscript_body_plain_head(self, stmt):
-        """True if stmt is a plain-Name-head rule whose body contains subscript atoms."""
-        if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
+        """True if stmt is a rule with an argument-free head (`a`, `a[0.4]`) whose body
+        contains subscript atoms; grounding it needs the predicate domains."""
+        return self._is_propositional_rule(stmt) and self._body_has_subscripts(stmt.annotation)
+
+    def _is_propositional_rule(self, stmt):
+        """A rule whose head has no arguments, `a :- ...` or annotated `a[0.4] :- ...`,
+        and whose body has atoms to ground or comparisons to evaluate."""
+        if not isinstance(stmt, ast.AnnAssign) or _eval_weight(stmt.annotation) is not None:
             return False
-        return self._body_has_subscripts(stmt.annotation)
+        target = stmt.target
+        if isinstance(target, ast.Subscript):
+            pred, args, _, _ = self._split_head(target)
+            if pred is None or args:
+                return False
+        elif not isinstance(target, ast.Name):
+            return False
+        return self._body_has_subscripts(stmt.annotation) or any(
+            _is_term_comparison(n) for n in ast.walk(stmt.annotation))
+
+    def _ground_propositional_rule(self, node):
+        """Ground the body of a rule whose head has no arguments: rewrite body atoms to
+        ground names, one rule per substitution of the body's variables (an existential
+        body becomes a disjunction of rules). The head, with any annotation, is kept."""
+        target = node.target
+        body, inequalities = self._extract_inequalities(node.annotation)
+        body = self._expand_local_negations(body, self._positive_vars(body))
+        var_domains = self._get_variable_domains(body)
+        self._check_inequalities_bound(inequalities, var_domains)
+        if not var_domains:
+            if not self._satisfies_inequalities({}, inequalities):
+                return []
+            node.annotation = self._substitute_node(body, {})
+            return node
+        rules = []
+        for substitution in self._enumerate_substitutions(var_domains):
+            if not self._satisfies_inequalities(substitution, inequalities):
+                continue
+            rules.append(ast.AnnAssign(
+                target=copy.deepcopy(target),
+                annotation=self._substitute_node(body, substitution),
+                value=None,
+                simple=1,
+            ))
+        return rules
 
     def visit_AnnAssign(self, node):
         target = node.target
 
+        if self._is_propositional_rule(node):
+            return self._ground_propositional_rule(node)
         if not isinstance(target, ast.Subscript):
-            # Plain-Name head: rewrite body subscripts when they reference known predicates.
-            # This handles `someHead :- pred[c1]` (ground body atom) and
-            # `someHead :- pred[_]` (wildcard, already renamed to ANON* before this runs).
-            has_comparison = any(_is_term_comparison(n) for n in ast.walk(node.annotation))
-            if isinstance(target, ast.Name) and (
-                self._body_has_subscripts(node.annotation) or has_comparison
-            ):
-                body, inequalities = self._extract_inequalities(node.annotation)
-                body = self._expand_local_negations(body, self._positive_vars(body))
-                var_domains = self._get_variable_domains(body)
-                self._check_inequalities_bound(inequalities, var_domains)
-                if not var_domains:
-                    # All-ground body — rewrite subscripts with an empty substitution.
-                    if not self._satisfies_inequalities({}, inequalities):
-                        return []
-                    node.annotation = self._substitute_node(body, {})
-                    return node
-                # Body has variables (including renamed wildcards) — one rule per substitution.
-                rules = []
-                for substitution in self._enumerate_substitutions(var_domains):
-                    if not self._satisfies_inequalities(substitution, inequalities):
-                        continue
-                    ground_body = self._substitute_node(body, substitution)
-                    rules.append(ast.AnnAssign(
-                        target=copy.deepcopy(target),
-                        annotation=ground_body,
-                        value=None,
-                        simple=1,
-                    ))
-                return rules
             return node
 
         # a fact: every subscript element is an argument (`p[n1]: 0.3`, `p[1]: 1.0`)
@@ -657,7 +761,7 @@ class PLPGroundingTransformer(ast.NodeTransformer):
         deferred_q  = []   # query/evidence calls with wildcard subscripts (need all domains known)
 
         for stmt in node.body:
-            if self._is_first_order_stmt(stmt):
+            if self._is_first_order_stmt(stmt) or self._ad_rule_parts(stmt) is not None:
                 deferred_fo.append(stmt)
             elif self._has_subscript_body_plain_head(stmt):
                 deferred_wc.append(stmt)
@@ -670,9 +774,12 @@ class PLPGroundingTransformer(ast.NodeTransformer):
         # to be derivable; registering them lets body atoms like `~hit[x]` be grounded to
         # `hit__x` (an undefined, hence false, atom) instead of being left unresolved.
         for stmt in deferred_fo:
-            pred, _, _, _ = self._split_head(stmt.target)
-            if pred is not None:
-                self.predicate_domains.setdefault(pred, {})
+            ad_rule = self._ad_rule_parts(stmt)
+            preds = ([pred for pred, args, _ in ad_rule[0] if args] if ad_rule is not None
+                     else [self._split_head(stmt.target)[0]])
+            for pred in preds:
+                if pred is not None:
+                    self.predicate_domains.setdefault(pred, {})
 
         # Relevance grounding: forward-chain from base facts to find only derivable atoms.
         # This also populates predicate_domains for derived predicates.
@@ -722,7 +829,8 @@ class PLPGroundingTransformer(ast.NodeTransformer):
             raise ValueError(f"Inhibitory head in an annotated disjunction: {ast.unparse(node)}")
         if self._is_first_order(args):
             raise ValueError(
-                f"First-order annotated disjunctions are not supported: {ast.unparse(node)}")
+                f"First-order annotated disjunction without a body: {ast.unparse(node)}. "
+                f"Bind its variables with a body, `... <= body`")
         self._register_ground_fact(pred, args)
         name = self._ground_name(pred, args)
         if weight is None:
@@ -739,6 +847,10 @@ class PLPGroundingTransformer(ast.NodeTransformer):
 
     def visit_Expr(self, node):
         val = node.value
+
+        ad_rule = self._ad_rule_parts(node)
+        if ad_rule is not None:
+            return self._ground_ad_rule(*ad_rule)
 
         if isinstance(val, ast.BinOp) and isinstance(val.op, ast.BitOr) and self._is_disjunction_of_heads(val):
             node.value = self._ground_annotated_disjunction(val)
