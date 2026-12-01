@@ -274,3 +274,149 @@ def test_first_order_2():
 #         query(path[n1,n5])   
 
 #     assert prob(graph) == pytest.approx(0.25824, abs=1e-5)
+
+# ---------------------------------------------------------------------------
+# Closed-world negation: a negated atom that cannot be derived is true.
+# Previously a rule body was dropped whenever it mentioned an undefined atom,
+# regardless of polarity, and the first-order grounder took variable domains
+# from negated literals, so e.g. `safe[x]` below got probability 0.
+# ---------------------------------------------------------------------------
+
+def probs(program) -> list[float]:
+    out = program.inference()
+    out = out if isinstance(out, list) else [out]
+    return [o.inference.item() for o in out]
+
+
+def test_negated_atom_undefined():
+    # ProbLog: 0.4::a. p :- a, \+q.  query(p).  % 0.4  (q has no clauses)
+    @Parser(language="plp")
+    def prog():
+        a: 0.4
+        p :- a & ~q
+        query(p)
+
+    assert prob(prog) == pytest.approx(0.4, abs=1e-5)
+
+
+def test_disjunct_undefined():
+    @Parser(language="plp")
+    def prog():
+        a: 0.4
+        p :- a | q
+        query(p)
+
+    assert prob(prog) == pytest.approx(0.4, abs=1e-5)
+
+
+def test_negation_of_undefined_is_certain():
+    # p always holds; r :- \+p never does; s holds because its second disjunct does
+    @Parser(language="plp")
+    def prog():
+        a: 0.3
+        p :- ~q
+        r :- ~p
+        s :- a | ~q
+        query(p)
+        query(r)
+        query(s)
+
+    assert probs(prog) == pytest.approx([1.0, 0.0, 1.0], abs=1e-5)
+
+
+def test_negation_of_certain_atom_with_evidence():
+    @Parser(language="plp")
+    def prog():
+        a: 0.3
+        b: 0.6
+        p :- ~q
+        r :- p & a
+        r :- b
+        evidence(p, True)
+        query(r)
+
+    assert prob(prog) == pytest.approx(1 - 0.7 * 0.4, abs=1e-5)
+
+
+def test_first_order_negated_atom_not_derivable():
+    # hit[x] has no derivation, so safe[x] is certain; hit[y] holds w.p. 0.5
+    @Parser(language="plp")
+    def prog():
+        n[x]: 1.0
+        n[y]: 1.0
+        e[x, y]: 0.5
+        hit[B] :- e[C, B]
+        safe[A] :- n[A] & ~hit[A]
+        query(safe[x])
+        query(safe[y])
+
+    assert probs(prog) == pytest.approx([1.0, 0.5], abs=1e-5)
+
+
+def test_first_order_negated_atom_no_base_facts():
+    # the body predicate of hit has no facts at all
+    @Parser(language="plp")
+    def prog():
+        n[x]: 1.0
+        e[y, z]: 0.0
+        hit[B] :- f[C, B]
+        safe[A] :- n[A] & ~hit[A]
+        query(safe[x])
+
+    assert prob(prog) == pytest.approx(1.0, abs=1e-5)
+
+
+def test_first_order_double_negation():
+    @Parser(language="plp")
+    def prog():
+        n[x]: 1.0
+        n[y]: 1.0
+        e[x, y]: 0.5
+        hit[B] :- e[C, B]
+        safe[A] :- n[A] & ~hit[A]
+        unsafe[A] :- n[A] & ~safe[A]
+        query(unsafe[x])
+        query(unsafe[y])
+
+    assert probs(prog) == pytest.approx([0.0, 0.5], abs=1e-5)
+
+
+def _structural_sufficiency(weights):
+    """Pr(every attacker of a is itself attacked), for independent attack edges
+    `weights[(b, a)]`, as a plp program and in closed form."""
+    args = sorted({x for edge in weights for x in edge})
+    lines = [f"arg[{a}]: 1.0" for a in args]
+    lines += [f"att[{b}, {a}]: {w}" for (b, a), w in weights.items()]
+    lines += [
+        "defended[B] :- att[C, B]",
+        "unanswered[A] :- att[B, A] & ~defended[B]",
+        "sufficient[A] :- arg[A] & ~unanswered[A]",
+    ]
+    lines += [f"query(sufficient[{a}])" for a in args]
+    src = "def ss():\n" + "\n".join("    " + l for l in lines)
+
+    expected = []
+    for a in args:
+        p = 1.0
+        for (b, target), w in weights.items():
+            if target == a:
+                unattacked = 1.0
+                for (c, t), v in weights.items():
+                    if t == b:
+                        unattacked *= 1.0 - v
+                p *= 1.0 - w * unattacked
+        expected.append(p)
+    return Parser(language="plp").parse(src), expected
+
+
+@pytest.mark.parametrize("weights", [
+    # Appendix D of arXiv:2605.19141: a3 attacks a1, a4 attacks a3, a2 attacks a4
+    {("a3", "a1"): 1.0, ("a4", "a3"): 1.0, ("a2", "a4"): 0.3},
+    # a mutual attack plus an unattacked attacker
+    {("a1", "a2"): 0.9, ("a2", "a1"): 0.9, ("a3", "a1"): 0.5},
+    # a chain, where the head of the chain is never attacked
+    {("a1", "a2"): 0.6, ("a2", "a3"): 0.7, ("a3", "a4"): 0.8},
+])
+def test_structural_sufficiency_closed_form(weights):
+    program, expected = _structural_sufficiency(weights)
+    assert probs(program) == pytest.approx(expected, abs=1e-5)

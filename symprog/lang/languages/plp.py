@@ -117,21 +117,48 @@ class PLPGroundingTransformer(ast.NodeTransformer):
                 self.predicate_domains[pred].setdefault(i, set()).add(arg)
                 self.constants.add(arg)
 
+    def _atoms_by_polarity(self, node, negated=False, out=None):
+        """Collect `(subscript, negated)` for every predicate atom in a rule body.
+
+        `negated` is True when the atom sits under an odd number of `~`. The `-`
+        introduced by the `:-` syntax is not a negation and is walked through.
+        """
+        if out is None:
+            out = []
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.Invert, ast.Not)):
+            self._atoms_by_polarity(node.operand, not negated, out)
+        elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            out.append((node, negated))
+        else:
+            for child in ast.iter_child_nodes(node):
+                self._atoms_by_polarity(child, negated, out)
+        return out
+
+    @staticmethod
+    def _merge_domains(positive, negative):
+        """Variable domains come from positive literals: a negated literal holds exactly
+        when its atom is *not* derivable, so it must not restrict the domain. Variables
+        that occur only in negated literals (unsafe in Prolog terms) keep the domain
+        their negated literals give them."""
+        for var, dom in negative.items():
+            positive.setdefault(var, dom)
+        return positive
+
     def _get_variable_domains(self, body_node):
-        domains = {}
-        for child in ast.walk(body_node):
-            if isinstance(child, ast.Subscript) and isinstance(child.value, ast.Name):
-                pred, args = self._parse_subscript(child)
-                if pred is None:
-                    continue
-                for i, arg in enumerate(args):
-                    if self._is_variable(arg):
-                        pred_domain = self.predicate_domains.get(pred, {}).get(i, set())
-                        if arg in domains:
-                            domains[arg] = domains[arg] & pred_domain
-                        else:
-                            domains[arg] = set(pred_domain)
-        return domains
+        positive, negative = {}, {}
+        for child, negated in self._atoms_by_polarity(body_node):
+            pred, args = self._parse_subscript(child)
+            if pred is None:
+                continue
+            domains = negative if negated else positive
+            for i, arg in enumerate(args):
+                if self._is_variable(arg):
+                    pred_domain = self.predicate_domains.get(pred, {}).get(i, set())
+                    if arg in domains:
+                        domains[arg] = domains[arg] & pred_domain
+                    else:
+                        domains[arg] = set(pred_domain)
+        return self._merge_domains(positive, negative)
 
     def _ground_name(self, pred, args):
         return f"{pred}__{'__'.join(str(a) for a in args)}"
@@ -256,13 +283,13 @@ class PLPGroundingTransformer(ast.NodeTransformer):
         in derivable that match the pattern (constants must equal, variables are free).
         Returns a dict mapping variable name → set of possible ground values.
         """
-        domains: dict[str, set] = {}
-        for child in ast.walk(body_node):
-            if not isinstance(child, ast.Subscript) or not isinstance(child.value, ast.Name):
-                continue
+        positive: dict[str, set] = {}
+        negative: dict[str, set] = {}
+        for child, negated in self._atoms_by_polarity(body_node):
             pred, args = self._parse_subscript(child)
             if pred is None or not args:
                 continue
+            domains = negative if negated else positive
             for (dpred, dargs) in derivable:
                 if dpred != pred or len(dargs) != len(args):
                     continue
@@ -276,21 +303,37 @@ class PLPGroundingTransformer(ast.NodeTransformer):
                     for parg, darg in zip(args, dargs):
                         if self._is_variable(parg):
                             domains.setdefault(str(parg), set()).add(str(darg))
-        return domains
+        return self._merge_domains(positive, negative)
 
     def _body_is_derivable(self, node, derivable_names: set) -> bool:
-        """True iff every ground predicate atom referenced in node is in derivable_names."""
+        """True iff the ground body can possibly hold, given the derivable atoms.
+
+        A positive atom can hold only if it is derivable. A negated literal never rules
+        a body out: if its atom is not derivable, the literal is certainly true. A
+        disjunction can hold if either side can.
+        """
         known_preds = set(self.predicate_domains.keys())
-        for child in ast.walk(node):
-            if not isinstance(child, ast.Name) or not isinstance(child.ctx, ast.Load):
-                continue
-            name = child.id
-            for pred in known_preds:
-                if name == pred or name.startswith(pred + '__'):
-                    if name not in derivable_names:
-                        return False
-                    break
-        return True
+
+        def is_atom(name):
+            return any(name == pred or name.startswith(pred + '__') for pred in known_preds)
+
+        def may_hold(n):
+            if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.Invert, ast.Not)):
+                return True
+            if isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitAnd):
+                return may_hold(n.left) and may_hold(n.right)
+            if isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitOr):
+                return may_hold(n.left) or may_hold(n.right)
+            if isinstance(n, ast.BoolOp):
+                combine = all if isinstance(n.op, ast.And) else any
+                return combine(may_hold(v) for v in n.values)
+            if isinstance(n, ast.Constant) and isinstance(n.value, bool):
+                return n.value
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                return not is_atom(n.id) or n.id in derivable_names
+            return all(may_hold(child) for child in ast.iter_child_nodes(n))
+
+        return may_hold(node)
 
     def _head_args_from_fo_stmt(self, stmt):
         """Return (pred, head_args) for a first-order AnnAssign, stripping any trailing weight."""
@@ -522,6 +565,14 @@ class PLPGroundingTransformer(ast.NodeTransformer):
                 deferred_q.append(stmt)
             else:
                 new_body.extend(self._visit_stmt(stmt))
+
+        # Heads of first-order rules are predicates even when none of their atoms turns out
+        # to be derivable; registering them lets body atoms like `~hit[x]` be grounded to
+        # `hit__x` (an undefined, hence false, atom) instead of being left unresolved.
+        for stmt in deferred_fo:
+            pred, _ = self._head_args_from_fo_stmt(stmt)
+            if pred is not None:
+                self.predicate_domains.setdefault(pred, {})
 
         # Relevance grounding: forward-chain from base facts to find only derivable atoms.
         # This also populates predicate_domains for derived predicates.
@@ -1251,6 +1302,72 @@ class PLPTransformer(ast.NodeTransformer):
                 return True
         return False
 
+    def _close_world(self, node, defined):
+        """Simplify a rule body under the closed-world assumption: an undefined atom is False.
+
+        Returns ``True`` or ``False`` when the body simplifies to a constant, and the
+        simplified expression otherwise. Polarity matters: ``not q`` with ``q`` undefined
+        is True, and an undefined disjunct is dropped rather than falsifying the body.
+        Expression forms other than and/or/not/atoms fall back to treating any undefined
+        atom as making the whole body false.
+        """
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            return node if node.id in defined else False
+        if isinstance(node, ast.Constant) and isinstance(node.value, bool):
+            return node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            operand = self._close_world(node.operand, defined)
+            if isinstance(operand, bool):
+                return not operand
+            return ast.UnaryOp(op=ast.Not(), operand=operand)
+        if isinstance(node, ast.BoolOp):
+            is_and = isinstance(node.op, ast.And)
+            values = []
+            for value in node.values:
+                v = self._close_world(value, defined)
+                if isinstance(v, bool):
+                    if v is not is_and:     # False in a conjunction, True in a disjunction
+                        return v
+                    continue                # the identity element: drop it
+                values.append(v)
+            if not values:
+                return is_and
+            if len(values) == 1:
+                return values[0]
+            return ast.BoolOp(op=node.op, values=values)
+        return False if self._has_undefined(node, defined) else node
+
+    def _certain_body(self, head, new_body):
+        """A body that is always true, as a weight-1 variable (constant rule values are not
+        turned into formulas by `PLPSemantics`)."""
+        name = f"{head}__true"
+        if name not in self.clause_weights:
+            self.clause_weights[name] = 1.0
+            self.variable_weights[name] = 1.0
+            new_body.append(make_sampler(name, 1.0))
+        return ast.Name(id=name, ctx=ast.Load())
+
+    def _close_world_rules(self, rules, new_body):
+        """Apply `_close_world` to every body in `rules` (head → bodies), in place.
+        Drops bodies that are false and heads left without bodies; returns True if anything changed."""
+        defined = set(self.fact_weights) | set(self.clause_weights) | set(self.rules)
+        changed = False
+        for head in list(rules):
+            bodies = []
+            for body in rules[head]:
+                v = self._close_world(body, defined)
+                if v is False:
+                    continue
+                bodies.append(self._certain_body(head, new_body) if v is True else v)
+            if [ast.dump(b) for b in bodies] != [ast.dump(b) for b in rules[head]]:
+                changed = True
+                rules[head] = bodies
+            if not rules[head]:
+                del rules[head]
+                if rules is self.rules:
+                    self.rule_order = [h for h in self.rule_order if h != head]
+        return changed
+
     def _make_simple_assignment(self, head):
         """Emit: head = body1 or body2 or ..."""
         return ast.Assign(
@@ -1286,28 +1403,14 @@ class PLPTransformer(ast.NodeTransformer):
         ## first-pass results (AD mutual exclusion asserts, etc.)
         new_body.extend(first_pass_stmts)
 
-        ## closed-world: prune rule bodies with undefined atoms (fixed point),
-        ## then emit zero-weight samplers for pruned heads
+        ## closed-world: undefined atoms are false. Simplify rule bodies accordingly and
+        ## drop the bodies that become false (fixed point, since dropping every body of a
+        ## head makes that head undefined), then emit zero-weight samplers for dropped heads
         all_heads = set(self.rules) | set(self.neg_rules)
         changed = True
         while changed:
-            changed = False
-            defined = set(self.fact_weights) | set(self.clause_weights) | set(self.rules)
-            for head in list(self.rules):
-                pruned = [b for b in self.rules[head] if not self._has_undefined(b, defined)]
-                if len(pruned) != len(self.rules[head]):
-                    changed = True
-                    self.rules[head] = pruned
-                if not self.rules[head]:
-                    del self.rules[head]
-                    self.rule_order = [h for h in self.rule_order if h != head]
-            for head in list(self.neg_rules):
-                pruned = [b for b in self.neg_rules[head] if not self._has_undefined(b, defined)]
-                if len(pruned) != len(self.neg_rules[head]):
-                    changed = True
-                    self.neg_rules[head] = pruned
-                if not self.neg_rules[head]:
-                    del self.neg_rules[head]
+            changed = self._close_world_rules(self.rules, new_body)
+            changed = self._close_world_rules(self.neg_rules, new_body) or changed
 
         surviving = set(self.fact_weights) | set(self.clause_weights) | set(self.rules)
         for name in sorted(all_heads - surviving):
