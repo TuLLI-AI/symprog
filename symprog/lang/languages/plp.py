@@ -227,7 +227,14 @@ class PLPGroundingTransformer(ast.NodeTransformer):
         return f"{pred}__{'__'.join(str(a) for a in args)}"
 
     def _substitute_node(self, node, substitution):
-        return _PLPSubstituter(substitution, self).visit(copy.deepcopy(node))
+        result = _PLPSubstituter(substitution, self).visit(copy.deepcopy(node))
+        for child in ast.walk(result):
+            if _is_term_comparison(child):
+                raise ValueError(
+                    f"Comparison `{ast.unparse(child)}` has a variable that no positive atom "
+                    f"in the rule body binds"
+                )
+        return result
 
     def _enumerate_substitutions(self, var_domains):
         vars_list = sorted(var_domains.keys())
@@ -325,6 +332,13 @@ class PLPGroundingTransformer(ast.NodeTransformer):
             return rebuilt, ineqs
 
         return node, []
+
+    def _check_inequalities_bound(self, inequalities, var_domains):
+        """Every variable of an extracted inequality must be bound by the rule."""
+        for side in (x for pair in inequalities for x in pair):
+            if self._is_variable(side) and side not in var_domains:
+                raise ValueError(
+                    f"Inequality on `{side}`, which no positive atom in the rule binds")
 
     def _satisfies_inequalities(self, substitution, inequalities):
         """Return True iff all inequality constraints pass for this substitution."""
@@ -476,16 +490,24 @@ class PLPGroundingTransformer(ast.NodeTransformer):
             # Plain-Name head: rewrite body subscripts when they reference known predicates.
             # This handles `someHead :- pred[c1]` (ground body atom) and
             # `someHead :- pred[_]` (wildcard, already renamed to ANON* before this runs).
-            if isinstance(target, ast.Name) and self._body_has_subscripts(node.annotation):
-                body = node.annotation
+            has_comparison = any(_is_term_comparison(n) for n in ast.walk(node.annotation))
+            if isinstance(target, ast.Name) and (
+                self._body_has_subscripts(node.annotation) or has_comparison
+            ):
+                body, inequalities = self._extract_inequalities(node.annotation)
                 var_domains = self._get_variable_domains(body)
+                self._check_inequalities_bound(inequalities, var_domains)
                 if not var_domains:
                     # All-ground body — rewrite subscripts with an empty substitution.
+                    if not self._satisfies_inequalities({}, inequalities):
+                        return []
                     node.annotation = self._substitute_node(body, {})
                     return node
                 # Body has variables (including renamed wildcards) — one rule per substitution.
                 rules = []
                 for substitution in self._enumerate_substitutions(var_domains):
+                    if not self._satisfies_inequalities(substitution, inequalities):
+                        continue
                     ground_body = self._substitute_node(body, substitution)
                     rules.append(ast.AnnAssign(
                         target=copy.deepcopy(target),
@@ -524,6 +546,7 @@ class PLPGroundingTransformer(ast.NodeTransformer):
         for v in head_args:
             if self._is_variable(v) and v not in var_domains:
                 var_domains[v] = set(self.constants)
+        self._check_inequalities_bound(inequalities, var_domains)
 
         ground_rules = []
         for substitution in self._enumerate_substitutions(var_domains):
@@ -728,11 +751,38 @@ class _WildcardRenamer(ast.NodeTransformer):
         return node
 
 
+def _is_term_comparison(node):
+    """`X != Y` or `X == a`: a single equality test between variables or constants."""
+    return (isinstance(node, ast.Compare) and len(node.ops) == 1
+            and isinstance(node.ops[0], (ast.Eq, ast.NotEq))
+            and all(isinstance(n, (ast.Name, ast.Constant)) for n in (node.left, node.comparators[0])))
+
+
 class _PLPSubstituter(ast.NodeTransformer):
 
     def __init__(self, substitution, grounding):
         self.substitution = substitution
         self.grounding = grounding
+
+    def _term_value(self, node):
+        """The ground value of a comparison operand, or None while it is an unbound variable."""
+        if isinstance(node, ast.Constant):
+            return str(node.value)
+        if self.grounding._is_variable(node.id):
+            value = self.substitution.get(node.id)
+            return None if value is None else str(value)
+        return node.id
+
+    def visit_Compare(self, node):
+        """Fold `X != Y` / `X == Y` to a constant once both sides are ground, wherever it
+        occurs in the body (under `~`, inside `|`, ...)."""
+        self.generic_visit(node)
+        if not _is_term_comparison(node):
+            return node
+        left, right = self._term_value(node.left), self._term_value(node.comparators[0])
+        if left is None or right is None:
+            return node
+        return ast.Constant((left == right) == isinstance(node.ops[0], ast.Eq))
 
     def visit_Subscript(self, node):
         self.generic_visit(node)

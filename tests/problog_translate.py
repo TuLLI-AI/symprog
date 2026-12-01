@@ -327,7 +327,7 @@ _RESERVED = set(keyword.kwlist) | set(getattr(keyword, "softkwlist", [])) | {
 
 _ARITH = {"is", "<", ">", "=<", ">=", "=:=", "=\\=", "+", "-", "*", "/", "//", "mod", "**",
           "^", "succ", "plus", "abs", "min", "max"}
-_UNIFY = {"=", "==", "@<", "@>", "@=<", "@>=", "=.."}
+_UNIFY = {"=", "@<", "@>", "@=<", "@>=", "=.."}
 _BUILTINS = {
     "call", "findall", "forall", "between", "member", "memberchk", "length", "append",
     "aggregate", "aggregate_all", "bagof", "setof", "msort", "sort", "sort/4", "nth0", "nth1",
@@ -512,14 +512,13 @@ class Translator:
             return None
         if name in ("fail", "false") and not args:
             return "fail_"  # never defined, so false under the closed-world assumption
-        if name in ("\\=", "\\==") and len(args) == 2:
+        if name in ("\\=", "\\==", "==") and len(args) == 2:
             a, b = args
-            if _is_ground(a) and _is_ground(b):
-                return None if a != b else "fail_"
-            if not top:
-                raise Unsupported("inequality under negation or disjunction", show(term))
-            self.desugared.add("inequality")
-            return f"({self._arg(a)} != {self._arg(b)})"
+            for side in (a, b):
+                if not isinstance(side, Var):
+                    mangle_const(side)  # raises for compound terms and lists
+            op = "==" if name == "==" else "!="
+            return f"({self._arg(a)} {op} {self._arg(b)})"
         if name in ("->", "*->"):
             raise Unsupported("if-then-else", show(term))
         if name in _ARITH and args:

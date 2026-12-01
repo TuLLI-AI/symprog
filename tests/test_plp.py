@@ -720,3 +720,86 @@ def test_first_order_annotated_disjunction_rejected():
         Parser(language="plp").parse(
             "def prog():\n    n[a]: 1.0\n    p[X, 0.3] | q[X, 0.7]\n    query(p[a])\n"
         ).inference()
+
+
+# ---------------------------------------------------------------------------
+# Inequality and equality between terms
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("rule", [
+    "two :- p[X] & p[Y] & (X != Y)",   # plain-name head (used to give 0)
+    "two :- p[X] & p[Y] & X != Y",     # unparenthesised: Python reads (... & X) != Y
+])
+def test_inequality_plain_name_head(rule):
+    prog = Parser(language="plp").parse(
+        f"def prog():\n    p[n1]: 0.5\n    p[n2]: 0.5\n    {rule}\n    query(two)\n"
+    )
+    assert probs(prog) == pytest.approx([0.25], abs=1e-6)
+
+
+def test_inequality_first_order_head():
+    @Parser(language="plp")
+    def prog():
+        p[n1]: 0.5
+        p[n2]: 0.5
+        q[X] :- p[X] & p[Y] & (X != Y)
+        query(q[n1])
+
+    assert probs(prog) == pytest.approx([0.25], abs=1e-6)
+
+
+def test_inequality_under_negation():
+    """`~(X != n1)` holds only for X = n1 (it used to be dropped)."""
+    @Parser(language="plp")
+    def prog():
+        p[n1]: 0.5
+        p[n2]: 0.5
+        q[X] :- p[X] & ~(X != n1)
+        query(q[n1])
+        query(q[n2])
+
+    assert probs(prog) == pytest.approx([0.5, 0.0], abs=1e-6)
+
+
+def test_inequality_in_disjunction():
+    @Parser(language="plp")
+    def prog():
+        p[n1]: 0.5
+        p[n2]: 0.5
+        c: 0.2
+        q[X] :- p[X] & ((X != n1) | c)
+        query(q[n1])
+        query(q[n2])
+
+    assert probs(prog) == pytest.approx([0.1, 0.5], abs=1e-6)
+
+
+def test_equality():
+    @Parser(language="plp")
+    def prog():
+        p[n1]: 0.5
+        p[n2]: 0.5
+        q[X] :- p[X] & (X == n1)
+        query(q[n1])
+        query(q[n2])
+
+    assert probs(prog) == pytest.approx([0.5, 0.0], abs=1e-6)
+
+
+def test_ground_comparison_in_propositional_rule():
+    @Parser(language="plp")
+    def prog():
+        p: 0.5
+        q :- p & (a != b)
+        r :- p & (a == b)
+        query(q)
+        query(r)
+
+    assert probs(prog) == pytest.approx([0.5, 0.0], abs=1e-6)
+
+
+def test_unbound_inequality_rejected():
+    with pytest.raises(ValueError, match="no positive atom"):
+        Parser(language="plp").parse(
+            "def prog():\n    p[n1]: 0.5\n    q :- p[n1] & (X != n1)\n    query(q)\n"
+        ).inference()
