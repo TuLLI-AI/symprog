@@ -467,11 +467,7 @@ class Translator:
         return f"{pred}[{', '.join(self._arg(a) for a in term.args)}]"
 
     def goal(self, term) -> str:
-        """An atom used as a goal, query or evidence. A ground atom is written as the
-        name plp grounds it to, which also reaches atoms of annotated disjunctions
-        (plp only allows plain names there)."""
-        if isinstance(term, Struct) and term.args and _is_ground(term):
-            return self.ground_name(term)
+        """An atom used as a goal, query or evidence."""
         return self.atom(term)
 
     def ground_name(self, term) -> str:
@@ -557,9 +553,6 @@ class Translator:
             self.lines.append(f"{self.atom(term)} :- {body}")
         elif not term.args:
             self.lines.append(f"{self.atom(term)}[{', '.join(tags)}] :- {body}")
-        elif ground:
-            # plp reads constants inside a weighted head as arguments, so name the atom.
-            self.lines.append(f"{self.ground_name(term)}[{', '.join(tags)}] :- {body}")
         else:
             args = ", ".join(self._arg(a) for a in term.args)
             self.lines.append(f"{mangle_name(term.name)}[{args}, {', '.join(tags)}] :- {body}")
@@ -624,7 +617,7 @@ class Translator:
             raise Unsupported("first-order annotated disjunctions",
                               "; ".join(show(a) for a, _ in heads))
         if body is None:
-            self.lines.append(" | ".join(f"{self.ground_name(a)}[{w!r}]" for a, w in heads))
+            self.lines.append(" | ".join(self._weighted_atom(a, w) for a, w in heads))
             return
         if any(v for v in re.findall(r"\b[A-Z]\w*", body)):
             raise Unsupported("first-order annotated disjunctions", body)
@@ -633,6 +626,12 @@ class Translator:
         self.lines.append(" | ".join(f"{c}[{w!r}]" for c, (_, w) in zip(choices, heads)))
         for c, (atom, _) in zip(choices, heads):
             self.lines.append(f"{self.goal(atom)} :- {body} & {c}")
+
+    def _weighted_atom(self, term, weight: float) -> str:
+        """`p[a, b, w]`, or `p[w]` for an atom without arguments."""
+        if not term.args:
+            return f"{self.atom(term)}[{weight!r}]"
+        return f"{self.atom(term)[:-1]}, {weight!r}]"
 
     def evidence(self, term):
         target = term.args[0]

@@ -597,3 +597,126 @@ def test_deterministic_closure_is_certain():
         query(q)
 
     assert probs(prog) == pytest.approx([0.4], abs=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# Relational heads: ground and first-order rule heads, ADs, shared AD atoms
+# ---------------------------------------------------------------------------
+
+def test_weighted_ground_head_with_constant():
+    """`h[a, 0.3]` is h(a) with weight 0.3 (it used to become an invalid name h__a__0.3)."""
+    @Parser(language="plp")
+    def prog():
+        b: 0.5
+        h[a, 0.3] :- b
+        query(h[a])
+
+    assert probs(prog) == pytest.approx([0.15], abs=1e-6)
+
+
+def test_ground_rule_head_feeds_first_order_rule():
+    """p(n1) is only derived by a ground rule; q(X) :- p(X) must still see it."""
+    @Parser(language="plp")
+    def prog():
+        b: 0.5
+        p[n1] :- b
+        q[X] :- p[X]
+        query(q[n1])
+
+    assert probs(prog) == pytest.approx([0.5], abs=1e-6)
+
+
+def test_ground_head_with_existential_body():
+    """`p[n1] :- e[X]`: one ground clause per X, combined by noisy-or."""
+    @Parser(language="plp")
+    def prog():
+        e[a]: 0.5
+        e[b]: 0.5
+        p[n1, 0.4] :- e[X]
+        query(p[n1])
+
+    # each clause instance fires with 0.5 * 0.4 independently
+    assert probs(prog) == pytest.approx([1 - 0.8 ** 2], abs=1e-6)
+
+
+def test_first_order_inhibitor():
+    """`d[X, False] :- c[X]` inhibits d(X) (it used to be ignored)."""
+    @Parser(language="plp")
+    def prog():
+        c[n1]: 0.5
+        b[n1]: 1.0
+        d[X, 0.5] :- b[X]
+        d[X, False] :- c[X]
+        query(d[n1])
+
+    assert probs(prog) == pytest.approx([0.25], abs=1e-6)
+
+
+def test_relational_annotated_disjunction():
+    """ProbLog `0.3::p(1); 0.4::p(2).` with p used by other rules."""
+    @Parser(language="plp")
+    def prog():
+        p[n1, 0.3] | p[n2, 0.4]
+        a :- p[n1]
+        q[X] :- p[X]
+        none :- ~p[n1] & ~p[n2]
+        query(a)
+        query(none)
+        query(q[n2])
+
+    assert probs(prog) == pytest.approx([0.3, 0.3, 0.4], abs=1e-6)
+
+
+def test_ad_atom_also_rule_head():
+    @Parser(language="plp")
+    def prog():
+        x[0.3] | y[0.7]
+        c: 0.5
+        x :- c
+        query(x)
+        query(y)
+
+    # x: AD choice or c, independently; y is only the AD choice
+    assert probs(prog) == pytest.approx([1 - 0.7 * 0.5, 0.7], abs=1e-6)
+
+
+def test_ad_atom_also_fact():
+    @Parser(language="plp")
+    def prog():
+        x[0.3] | y[0.7]
+        x: 0.5
+        query(x)
+
+    assert probs(prog) == pytest.approx([0.65], abs=1e-6)
+
+
+def test_atom_in_two_ads():
+    @Parser(language="plp")
+    def prog():
+        x[0.3] | y[0.7]
+        x[0.5] | z[0.5]
+        query(x)
+        query(y)
+        query(z)
+
+    assert probs(prog) == pytest.approx([0.65, 0.7, 0.5], abs=1e-6)
+
+
+def test_relational_ad_atom_with_fact_and_rule():
+    @Parser(language="plp")
+    def prog():
+        p[n1, 0.3] | p[n2, 0.4]
+        p[n1]: 0.5
+        c: 0.2
+        p[n2] :- c
+        query(p[n1])
+        query(p[n2])
+
+    assert probs(prog) == pytest.approx([1 - 0.7 * 0.5, 1 - 0.6 * 0.8], abs=1e-6)
+
+
+def test_first_order_annotated_disjunction_rejected():
+    with pytest.raises(ValueError, match="First-order annotated disjunctions"):
+        Parser(language="plp").parse(
+            "def prog():\n    n[a]: 1.0\n    p[X, 0.3] | q[X, 0.7]\n    query(p[a])\n"
+        ).inference()

@@ -125,6 +125,48 @@ class PLPGroundingTransformer(ast.NodeTransformer):
             return pred, [v]
         return pred, []
 
+    def _split_head(self, node):
+        """Split a rule head `pred[args..., weight, False]` into (pred, args, weight, negated).
+
+        Annotations come last: a trailing `False` marks an inhibitory head and a trailing
+        number before it is the clause weight, so `h[a, 0.3]` is `h(a)` with weight 0.3
+        and `d[X, 0.5, False]` is `\\+d(X)` with weight 0.5. Everything before them is
+        an argument. Only for rule and AD heads: in a fact `p[1]: 0.3` the 1 is an argument.
+        """
+        if not isinstance(node, ast.Subscript) or not isinstance(node.value, ast.Name):
+            return None, [], None, False
+        elts = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+        negated = False
+        if elts and isinstance(elts[-1], ast.Constant) and elts[-1].value is False:
+            negated = True
+            elts = elts[:-1]
+        weight = None
+        if elts and not isinstance(elts[-1], ast.Name):
+            w = _eval_numeric(elts[-1])
+            if w is not None:
+                weight = w
+                elts = elts[:-1]
+        args = []
+        for e in elts:
+            if isinstance(e, ast.Name):
+                args.append(e.id)
+            elif isinstance(e, ast.Constant):
+                args.append(e.value)
+            else:
+                v = _eval_numeric(e)
+                args.append(v if v is not None else e)
+        return node.value.id, args, weight, negated
+
+    @staticmethod
+    def _annotated_head(name, weight, negated):
+        """A ground head with its annotations: `name`, `name[w]`, `name[False]`, `name[w, False]`."""
+        tags = ([ast.Constant(weight)] if weight is not None else []) + (
+            [ast.Constant(False)] if negated else [])
+        if not tags:
+            return ast.Name(id=name, ctx=ast.Store())
+        slc = tags[0] if len(tags) == 1 else ast.Tuple(elts=tags, ctx=ast.Load())
+        return ast.Subscript(value=ast.Name(id=name, ctx=ast.Load()), slice=slc, ctx=ast.Store())
+
     def _is_first_order(self, args):
         return any(self._is_variable(a) for a in args)
 
@@ -357,19 +399,14 @@ class PLPGroundingTransformer(ast.NodeTransformer):
         return may_hold(node)
 
     def _head_args_from_fo_stmt(self, stmt):
-        """Return (pred, head_args) for a first-order AnnAssign, stripping any trailing weight."""
-        if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Subscript):
+        """Return (pred, head_args) for a relational rule, or (None, None) for an inhibitory
+        one (`d[X, False] :- ...` never derives d)."""
+        if not self._is_first_order_stmt(stmt):
             return None, None
-        pred, args = self._parse_subscript(stmt.target)
-        if pred is None or not self._is_first_order(args):
+        pred, args, _, negated = self._split_head(stmt.target)
+        if negated:
             return None, None
-        head_args = args
-        if args and isinstance(stmt.target.slice, ast.Tuple):
-            last_elt = stmt.target.slice.elts[-1]
-            w = _eval_numeric(last_elt) if not isinstance(last_elt, ast.Name) else None
-            if w is not None:
-                head_args = args[:-1]
-        return pred, head_args
+        return pred, args
 
     def _compute_derivable(self, fo_stmts: list) -> set:
         """Forward-chain from explicitly declared facts to find all derivable ground atoms.
@@ -459,19 +496,12 @@ class PLPGroundingTransformer(ast.NodeTransformer):
                 return rules
             return node
 
-        # pass through weighted/inhibitory heads: b[0.4] :- c, b[False] :- c, b[0.2, False] :- c
-        # Also pass through fraction weights: b[1/3] :- c
-        if isinstance(target.slice, ast.Constant):
-            return node
-        if isinstance(target.slice, ast.Tuple) and all(isinstance(e, ast.Constant) for e in target.slice.elts):
-            return node
-        if _eval_numeric(target.slice) is not None:
-            return node
-
-        pred, args = self._parse_subscript(target)
-
+        # a fact: every subscript element is an argument (`p[n1]: 0.3`, `p[1]: 1.0`)
         ann_weight = _eval_weight(node.annotation)
         if ann_weight is not None:
+            pred, args = self._parse_subscript(target)
+            if not args:
+                return node
             if not self._is_first_order(args):
                 self._register_ground_fact(pred, args)
                 ground = self._ground_name(pred, args)
@@ -483,80 +513,48 @@ class PLPGroundingTransformer(ast.NodeTransformer):
                 )
             raise ValueError(f"Cannot have variables in weight declaration: {pred}[{args}]")
 
-        if self._is_first_order(args):
-            body_raw = node.annotation
-            body, inequalities = self._extract_inequalities(body_raw)
-            weight = None
-            head_args = args
-            if args and isinstance(target.slice, ast.Tuple):
-                last_elt = target.slice.elts[-1]
-                w = _eval_numeric(last_elt) if not isinstance(last_elt, ast.Name) else None
-                if w is not None:
-                    weight = w
-                    head_args = args[:-1]
+        pred, head_args, weight, negated = self._split_head(target)
+        if not head_args:
+            # propositional weighted / inhibitory head: b[0.4] :- c, b[False] :- c
+            return node
 
-            all_vars = set()
-            for a in head_args:
-                if self._is_variable(a):
-                    all_vars.add(a)
-            var_domains = self._get_variable_domains(body)
-            for v in all_vars:
-                if v not in var_domains:
-                    var_domains[v] = set(self.constants)
+        # a rule over a relational head, ground (`h[a, 0.3] :- b`) or first order
+        body, inequalities = self._extract_inequalities(node.annotation)
+        var_domains = self._get_variable_domains(body)
+        for v in head_args:
+            if self._is_variable(v) and v not in var_domains:
+                var_domains[v] = set(self.constants)
 
-            ground_rules = []
-            for substitution in self._enumerate_substitutions(var_domains):
-                if not self._satisfies_inequalities(substitution, inequalities):
-                    continue
-                ground_head_args = [substitution.get(a, a) for a in head_args]
-                # Relevance filter: skip atoms not reachable by forward-chaining
-                if self._derivable_names is not None:
-                    gname = self._ground_name(pred, ground_head_args)
-                    if gname not in self._derivable_names:
-                        continue
+        ground_rules = []
+        for substitution in self._enumerate_substitutions(var_domains):
+            if not self._satisfies_inequalities(substitution, inequalities):
+                continue
+            ground_head_args = [substitution.get(a, a) for a in head_args]
+            gname = self._ground_name(pred, ground_head_args)
+            # Relevance filter: skip atoms not reachable by forward-chaining
+            if self._derivable_names is not None and gname not in self._derivable_names:
+                continue
+            if not negated:
                 for i, arg in enumerate(ground_head_args):
                     self.predicate_domains.setdefault(pred, {}).setdefault(i, set()).add(arg)
-                ground_head = self._ground_name(pred, ground_head_args)
-
-                if weight is not None:
-                    head_node = ast.Subscript(
-                        value=ast.Name(id=ground_head, ctx=ast.Load()),
-                        slice=ast.Constant(weight),
-                        ctx=ast.Store(),
-                    )
-                else:
-                    head_node = ast.Name(id=ground_head, ctx=ast.Store())
-
-                ground_body = self._substitute_node(body, substitution)
-
-                ground_rules.append(ast.AnnAssign(
-                    target=head_node,
-                    annotation=ground_body,
-                    value=None,
-                    simple=1,
-                ))
-            return ground_rules
-
-        ground = self._ground_name(pred, args)
-        ground_body = self._substitute_node(node.annotation, {})
-        return ast.AnnAssign(
-            target=ast.Name(id=ground, ctx=ast.Store()),
-            annotation=ground_body,
-            value=None,
-            simple=1,
-        )
+            ground_rules.append(ast.AnnAssign(
+                target=self._annotated_head(gname, weight, negated),
+                annotation=self._substitute_node(body, substitution),
+                value=None,
+                simple=1,
+            ))
+        return ground_rules
 
     def _is_first_order_stmt(self, stmt):
+        """A rule (not a fact) whose head has arguments, ground or not. All of these are
+        grounded together, so ground heads also register their constants and take part
+        in forward chaining."""
         if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Subscript):
             return False
-        if isinstance(stmt.target.slice, ast.Constant):
+        if _eval_weight(stmt.annotation) is not None:
             return False
-        if isinstance(stmt.target.slice, ast.Tuple) and all(isinstance(e, ast.Constant) for e in stmt.target.slice.elts):
-            return False
-        if _eval_numeric(stmt.target.slice) is not None:
-            return False
-        pred, args = self._parse_subscript(stmt.target)
-        return pred is not None and self._is_first_order(args)
+        pred, args, _, _ = self._split_head(stmt.target)
+        return pred is not None and bool(args)
 
     def _visit_stmt(self, stmt):
         result = self.visit(stmt)
@@ -591,7 +589,7 @@ class PLPGroundingTransformer(ast.NodeTransformer):
         # to be derivable; registering them lets body atoms like `~hit[x]` be grounded to
         # `hit__x` (an undefined, hence false, atom) instead of being left unresolved.
         for stmt in deferred_fo:
-            pred, _ = self._head_args_from_fo_stmt(stmt)
+            pred, _, _, _ = self._split_head(stmt.target)
             if pred is not None:
                 self.predicate_domains.setdefault(pred, {})
 
@@ -629,8 +627,41 @@ class PLPGroundingTransformer(ast.NodeTransformer):
         pred, args = self._parse_subscript(inner)
         return pred is not None and self._is_first_order(args)
 
+    def _ground_annotated_disjunction(self, node):
+        """`p[n1, 0.3] | p[n2, 0.4]` → `p__n1[0.3] | p__n2[0.4]`, registering the atoms
+        like facts. Plain-name heads (`a[0.3] | b[0.7]`) are left as they are."""
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            node.left = self._ground_annotated_disjunction(node.left)
+            node.right = self._ground_annotated_disjunction(node.right)
+            return node
+        pred, args, weight, negated = self._split_head(node)
+        if not args:
+            return node
+        if negated:
+            raise ValueError(f"Inhibitory head in an annotated disjunction: {ast.unparse(node)}")
+        if self._is_first_order(args):
+            raise ValueError(
+                f"First-order annotated disjunctions are not supported: {ast.unparse(node)}")
+        self._register_ground_fact(pred, args)
+        name = self._ground_name(pred, args)
+        if weight is None:
+            return ast.Name(id=name, ctx=ast.Load())
+        return ast.Subscript(value=ast.Name(id=name, ctx=ast.Load()),
+                             slice=ast.Constant(weight), ctx=ast.Load())
+
+    @staticmethod
+    def _is_disjunction_of_heads(node):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return (PLPGroundingTransformer._is_disjunction_of_heads(node.left)
+                    and PLPGroundingTransformer._is_disjunction_of_heads(node.right))
+        return isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+
     def visit_Expr(self, node):
         val = node.value
+
+        if isinstance(val, ast.BinOp) and isinstance(val.op, ast.BitOr) and self._is_disjunction_of_heads(val):
+            node.value = self._ground_annotated_disjunction(val)
+            return node
 
         if isinstance(val, ast.Subscript) and isinstance(val.value, ast.Name):
             pred, args = self._parse_subscript(val)
@@ -882,6 +913,8 @@ class PLPTransformer(ast.NodeTransformer):
         self._categorical_groups = []  # [["a", "b", "c"], ...] — AD groups
         self._fact_occurrences = {}  # {"b": [0.3, 0.6]} — one weight per fact statement
         self.unrolled_vars = set()  # iteration copies of recursive heads, p__it1, ...
+        self._ad_asserts = []        # the exactly-one assert of each AD group, by group index
+        self._ad_group_weights = []  # the weight of each choice of each AD group
 
     def _parse_head(self, node):
         """Returns (name, weight, inhibitory).
@@ -1024,7 +1057,9 @@ class PLPTransformer(ast.NodeTransformer):
             names.append(none_name)
             self._categorical_groups[-1].append(none_name)
 
-        return ast.Assert(
+        self._ad_group_weights.append(
+            [w for _, w in pairs] + ([self.fact_weights[names[-1]]] if len(names) > len(pairs) else []))
+        assertion = ast.Assert(
             test=ast.Compare(
                 left=ast.Call(
                     func=ast.Name(id='sum', ctx=ast.Load()),
@@ -1038,6 +1073,8 @@ class PLPTransformer(ast.NodeTransformer):
                 comparators=[ast.Constant(1)],
             ),
         )
+        self._ad_asserts.append(assertion)
+        return assertion
     def _is_annotated_disjunction(self, node):
         """Check if a BinOp(BitOr) chain consists entirely of Subscript nodes (weighted heads)."""
         if isinstance(node, ast.Subscript):
@@ -1051,6 +1088,42 @@ class PLPTransformer(ast.NodeTransformer):
         self.fact_weights[name] = weight
         self.variable_weights[name] = weight  # type: ignore
 
+    def _split_shared_ad_atoms(self):
+        """Give an AD atom its own choice variable when it has other causes too.
+
+        An atom of an annotated disjunction that is also a rule head, a fact, or an atom
+        of another AD (``0.3::x; 0.7::y. x :- c.``) becomes a rule head over a fresh
+        choice ``x__ad<group>``, which takes its place in the AD, so its causes combine
+        by noisy-or rather than the AD's choice standing for the atom itself.
+        """
+        heads = set(self.rules) | set(self.neg_rules)
+        counts: dict[str, int] = {}
+        for group in self._categorical_groups:
+            for name in group:
+                counts[name] = counts.get(name, 0) + 1
+        shared = {
+            name for name in counts
+            if counts[name] > 1 or name in heads or name in self._fact_occurrences
+        }
+        for g, group in enumerate(self._categorical_groups):
+            for j, name in enumerate(group):
+                if name not in shared:
+                    continue
+                choice = f"{name}__ad{g}"
+                weight = self._ad_group_weights[g][j]
+                group[j] = choice
+                self.fact_weights[choice] = weight
+                self.variable_weights[choice] = weight
+                self._ad_variables.add(choice)
+                for elt in self._ad_asserts[g].test.left.args[0].elts:  # type: ignore
+                    if elt.id == name:
+                        elt.id = choice
+                self._add_rule(name, None, ast.Name(id=choice, ctx=ast.Load()))
+        for name in shared:
+            self.fact_weights.pop(name, None)
+            self.variable_weights.pop(name, None)
+            self._ad_variables.discard(name)
+
     def _split_shared_facts(self):
         """Give every fact statement its own independent choice, as in ProbLog.
 
@@ -1063,7 +1136,7 @@ class PLPTransformer(ast.NodeTransformer):
         for name, weights in self._fact_occurrences.items():
             if name in self._ad_variables or (len(weights) < 2 and name not in heads):
                 continue
-            del self.fact_weights[name]
+            self.fact_weights.pop(name, None)
             self.variable_weights.pop(name, None)
             for k, weight in enumerate(weights):
                 fact = f"{name}__f{k}"
@@ -1414,6 +1487,7 @@ class PLPTransformer(ast.NodeTransformer):
                 else:
                     first_pass_stmts.append(result)
 
+        self._split_shared_ad_atoms()
         self._split_shared_facts()
         new_body = []
 
