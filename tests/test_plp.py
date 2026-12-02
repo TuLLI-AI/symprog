@@ -237,43 +237,43 @@ def test_first_order_2():
 
     assert prob(fo) == pytest.approx(0.506, abs=1e-5)
 
-# def test_graph_1(): 
-#     # https://dtai.cs.kuleuven.be/problog/tutorial/basic/04_pgraph.html
-#     @Parser(language="plp")
-#     def graph():
-#         edge[n1,n2]: 0.6
-#         edge[n1,n3]: 0.1 
-#         edge[n2,n5]: 0.4
-#         edge[n2,n6]: 0.3
-#         edge[n3,n4]: 0.3 
-#         edge[n4,n5]: 0.8
-#         edge[n5,n6]: 0.2 
+def test_graph_1(): 
+    # https://dtai.cs.kuleuven.be/problog/tutorial/basic/04_pgraph.html
+    @Parser(language="plp")
+    def graph():
+        edge[n1,n2]: 0.6
+        edge[n1,n3]: 0.1 
+        edge[n2,n5]: 0.4
+        edge[n2,n6]: 0.3
+        edge[n3,n4]: 0.3 
+        edge[n4,n5]: 0.8
+        edge[n5,n6]: 0.2 
 
-#         path[X,Y] :- edge[X,Y]
-#         path[X,Y] :- edge[X,Z] & path[Z,Y]
+        path[X,Y] :- edge[X,Y]
+        path[X,Y] :- edge[X,Z] & path[Z,Y]
 
-#         query(path[n1,n6])   
+        query(path[n1,n6])   
 
-#     assert prob(graph) == pytest.approx(0.2167296, abs=1e-5)
+    assert prob(graph) == pytest.approx(0.2167296, abs=1e-5)
 
-# def test_graph_2(): 
-#     # https://dtai.cs.kuleuven.be/problog/tutorial/basic/04_pgraph.html
-#     @Parser(language="plp")
-#     def graph():
-#         edge[n1,n2]: 0.6
-#         edge[n1,n3]: 0.1 
-#         edge[n2,n5]: 0.4
-#         edge[n2,n6]: 0.3
-#         edge[n3,n4]: 0.3 
-#         edge[n4,n5]: 0.8
-#         edge[n5,n6]: 0.2 
+def test_graph_2(): 
+    # https://dtai.cs.kuleuven.be/problog/tutorial/basic/04_pgraph.html
+    @Parser(language="plp")
+    def graph():
+        edge[n1,n2]: 0.6
+        edge[n1,n3]: 0.1 
+        edge[n2,n5]: 0.4
+        edge[n2,n6]: 0.3
+        edge[n3,n4]: 0.3 
+        edge[n4,n5]: 0.8
+        edge[n5,n6]: 0.2 
 
-#         path[X,Y] :- edge[X,Y]
-#         path[X,Y] :- edge[X,Z] & path[Z,Y]
+        path[X,Y] :- edge[X,Y]
+        path[X,Y] :- edge[X,Z] & path[Z,Y]
 
-#         query(path[n1,n5])   
+        query(path[n1,n5])   
 
-#     assert prob(graph) == pytest.approx(0.25824, abs=1e-5)
+    assert prob(graph) == pytest.approx(0.25824, abs=1e-5)
 
 # ---------------------------------------------------------------------------
 # Closed-world negation: a negated atom that cannot be derived is true.
@@ -980,3 +980,34 @@ def test_false_evidence_on_underivable_atom_is_ignored():
 def test_true_evidence_on_underivable_atom_rejected():
     with pytest.raises(ValueError, match="no fact or rule can derive it"):
         _plp(["b[n1]: 0.5", "d[X] :- b[X] & c[X]", "evidence(d[n1], True)", "query(b[n1])"])
+
+
+# ---------------------------------------------------------------------------
+# Disjunctive bodies: a variable's values are the union over the disjuncts
+# (they used to be intersected across all atoms). Expected values are ProbLog's.
+# ---------------------------------------------------------------------------
+
+def test_disjunctive_body_first_order_head():
+    got = _plp(["a[c1]: 0.3", "b[c1]: 0.4", "b[c2]: 0.5", "h[X] :- a[X] | b[X]",
+                "query(h[c1])", "query(h[c2])"])
+    assert got == pytest.approx([0.58, 0.5], abs=1e-6)
+
+
+def test_disjunct_without_the_variable_leaves_it_unconstrained():
+    """In `a[X] & (b[X] | ~c[X, Y])` the negated disjunct holds for any X."""
+    got = _plp(["a[c1]: 0.3", "a[c2]: 0.5", "b[c1]: 0.4", "c[c2, d1]: 0.6",
+                "h[X] :- a[X] & (b[X] | ~c[X, Y])", "query(h[c1])", "query(h[c2])"])
+    assert got == pytest.approx([0.3, 0.2], abs=1e-6)
+
+
+def test_recursion_through_disjunction():
+    got = _plp(["e[c1, c2]: 0.5", "e[c2, c1]: 0.5", "s[c1]: 0.5",
+                "r[X] :- s[X] | (e[Y, X] & r[Y])", "query(r[c1])", "query(r[c2])"])
+    assert got == pytest.approx([0.5, 0.25], abs=1e-6)
+
+
+def test_nested_disjunction():
+    got = _plp(["a[c1]: 0.5", "b[c2]: 0.4", "c[c3]: 0.3", "d[c3]: 0.9",
+                "h[X] :- a[X] | (b[X] | (c[X] & d[X]))",
+                "query(h[c1])", "query(h[c2])", "query(h[c3])"])
+    assert got == pytest.approx([0.5, 0.4, 0.27], abs=1e-6)

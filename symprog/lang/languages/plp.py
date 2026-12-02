@@ -261,20 +261,43 @@ class PLPGroundingTransformer(ast.NodeTransformer):
         return node
 
     def _get_variable_domains(self, body_node):
-        positive, negative = {}, {}
-        for child, negated in self._atoms_by_polarity(body_node):
-            pred, args = self._parse_subscript(child)
-            if pred is None:
-                continue
-            domains = negative if negated else positive
+        """Possible values of the variables bound by a body, following its structure:
+        a conjunction intersects the values its conjuncts allow, a disjunction takes the
+        union over the disjuncts that bind the variable (`h[X] :- a[X] | b[X]` ranges X
+        over both a's and b's values), and atoms under negation bind nothing."""
+        node = body_node
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            return self._get_variable_domains(node.operand)   # the `:-` artifact
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.Invert, ast.Not)):
+            return {}
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            pred, args = self._parse_subscript(node)
+            domains: dict = {}
             for i, arg in enumerate(args):
                 if self._is_variable(arg):
-                    pred_domain = self.predicate_domains.get(pred, {}).get(i, set())
-                    if arg in domains:
-                        domains[arg] = domains[arg] & pred_domain
-                    else:
-                        domains[arg] = set(pred_domain)
-        return self._merge_domains(positive, negative)
+                    values = set(self.predicate_domains.get(pred, {}).get(i, set()))
+                    domains[arg] = domains[arg] & values if arg in domains else values
+            return domains
+        is_or = ((isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr))
+                 or (isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or)))
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitAnd, ast.BitOr)):
+            parts = [node.left, node.right]
+        elif isinstance(node, ast.BoolOp):
+            parts = node.values
+        else:
+            parts = list(ast.iter_child_nodes(node)) if not isinstance(node, ast.Compare) else []
+        part_domains = [self._get_variable_domains(part) for part in parts]
+        domains = {}
+        for var in set().union(*part_domains) if part_domains else set():
+            present = [d[var] for d in part_domains if var in d]
+            if not is_or:
+                domains[var] = set.intersection(*map(set, present))
+            elif len(present) == len(part_domains):
+                domains[var] = set.union(*map(set, present))
+            else:
+                # a disjunct that does not bind var holds for any value of it
+                domains[var] = set(self.constants)
+        return domains
 
     def _ground_name(self, pred, args):
         return f"{pred}__{'__'.join(str(a) for a in args)}"

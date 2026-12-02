@@ -2,8 +2,9 @@
 
 `generate(seed)` writes a small random ProbLog program within the fragment plp supports:
 probabilistic facts (some repeated), ground annotated disjunctions, rules with
-negation (some with variables local to the negation), positive recursion, weighted
-rules, inhibitory heads, first-order ADs with a body, inequalities and evidence.
+negation (some with variables local to the negation), disjunctions in bodies, positive
+recursion, weighted rules, inhibitory heads, first-order ADs with a body, inequalities
+and evidence.
 Programs are stratified by construction: positive literals use predicates of the same
 or a lower stratum (so cycles occur), negated ones strictly lower strata.
 
@@ -119,6 +120,24 @@ def generate(seed: int, n_consts: int = 3) -> Program:
         rng.shuffle(positives)
         parts = [_atom(p.name, a) for p, a in positives]
         bvars = sorted(bound & set(VARS))
+        if rng.random() < 0.2:
+            # a disjunction over already-bound variables (it binds nothing new); one
+            # disjunct may be negated
+            features.add("disjunction")
+            disjuncts = []
+            for k in range(2):
+                p, a = literal(stratum, strict)
+                a = [x if x not in VARS or x in bound else rng.choice(bvars or consts)
+                     for x in a]
+                negated = k == 1 and rng.random() < 0.3
+                if negated:
+                    pn, an = literal(stratum, True)
+                    an = [x if x not in VARS or x in bound else rng.choice(bvars or consts)
+                          for x in an]
+                    disjuncts.append(f"\\+{_atom(pn.name, an)}")
+                else:
+                    disjuncts.append(_atom(p.name, a))
+            parts.append(f"({disjuncts[0]} ; {disjuncts[1]})")
         if len(bvars) >= 2 and rng.random() < 0.2:
             features.add("inequality")
             x, y = rng.sample(bvars, 2)
@@ -133,16 +152,15 @@ def generate(seed: int, n_consts: int = 3) -> Program:
         head_vars = VARS[:p.arity]
         head = _atom(p.name, head_vars)
         for _ in range(rng.randint(1, 3)):
-            b = body(head_vars, p.stratum)
             r = rng.random()
             if r < 0.3:
                 features.add("weighted rule")
-                lines.append(f"{rng.choice(WEIGHTS[:-1])}::{head} :- {b}.")
+                lines.append(f"{rng.choice(WEIGHTS[:-1])}::{head} :- {body(head_vars, p.stratum)}.")
             elif r < 0.4:
                 features.add("inhibitor")
                 lines.append(f"{rng.choice(WEIGHTS)}::\\+{head} :- {body(head_vars, p.stratum, True)}.")
             else:
-                lines.append(f"{head} :- {b}.")
+                lines.append(f"{head} :- {body(head_vars, p.stratum)}.")
     # first-order AD with a body, over two derived predicates of one arity and stratum
     for p, q in itertools.combinations(derived, 2):
         if p.arity == q.arity and p.stratum == q.stratum and rng.random() < 0.3:

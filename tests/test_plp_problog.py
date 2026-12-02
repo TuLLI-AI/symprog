@@ -382,34 +382,34 @@ def test_earthquake_multivalued_ad_parameterised():
 #   0.3::e1(X,Y) :- a1(X,Z), b1(Z,Y).   % one path → 0.3
 #   0.3::e2(X,Y) :- a2(X,Z), b2(Z,Y).   % two paths → 1-(1-0.3)² = 0.51
 
-# def test_intermediate_join():
-#     @Parser(language="plp")
-#     def prog():
-#         a1[n1, n2]: 1.0
-#         b1[n2, n4]: 1.0
+def test_intermediate_join():
+    @Parser(language="plp")
+    def prog():
+        a1[n1, n2]: 1.0
+        b1[n2, n4]: 1.0
 
-#         a2[n1, n2]: 1.0; a2[n1, n3]: 1.0
-#         b2[n2, n4]: 1.0; b2[n3, n4]: 1.0
+        a2[n1, n2]: 1.0; a2[n1, n3]: 1.0
+        b2[n2, n4]: 1.0; b2[n3, n4]: 1.0
 
-#         e1[X, Y, 0.3] :- a1[X, Z] & b1[Z, Y]
-#         e2[X, Y, 0.3] :- a2[X, Z] & b2[Z, Y]
+        e1[X, Y, 0.3] :- a1[X, Z] & b1[Z, Y]
+        e2[X, Y, 0.3] :- a2[X, Z] & b2[Z, Y]
 
-#         query(e1[n1, n4])
+        query(e1[n1, n4])
 
-#     assert prob(prog) == pytest.approx(0.3, abs=1e-5)
+    assert prob(prog) == pytest.approx(0.3, abs=1e-5)
 
 
-# def test_intermediate_join_two_paths():
-#     @Parser(language="plp")
-#     def prog():
-#         a2[n1, n2]: 1.0; a2[n1, n3]: 1.0
-#         b2[n2, n4]: 1.0; b2[n3, n4]: 1.0
+def test_intermediate_join_two_paths():
+    @Parser(language="plp")
+    def prog():
+        a2[n1, n2]: 1.0; a2[n1, n3]: 1.0
+        b2[n2, n4]: 1.0; b2[n3, n4]: 1.0
 
-#         e2[X, Y, 0.3] :- a2[X, Z] & b2[Z, Y]
+        e2[X, Y, 0.3] :- a2[X, Z] & b2[Z, Y]
 
-#         query(e2[n1, n4])
+        query(e2[n1, n4])
 
-#     assert prob(prog) == pytest.approx(0.51, abs=1e-5)
+    assert prob(prog) == pytest.approx(0.51, abs=1e-5)
 
 
 # ---------------------------------------------------------------------------
