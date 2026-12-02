@@ -979,6 +979,7 @@ class Solver(Generic[T, I, O]):
         requires_grad: bool = False,
         tactic: tuple[str, ...] = ('tseitin-cnf',),
         no_simplify: bool = False,
+        compile_options: dict[str, Any] | None = None,
         **kwargs,
     ): 
         """Class method for constructing a Solver instance through initial translation
@@ -998,6 +999,10 @@ class Solver(Generic[T, I, O]):
                 An optional conditional formula to add.
             no_simplify (bool):
                 Whether to skip formula simplification (default=False).
+            compile_options (dict | None):
+                Options for compiling the CNF, passed to the solver's `load_dimacs`;
+                for SDDs these are `vtree`, `var_order`, `search_period` and
+                `post_minimize` (see `SddMapper.load_dimacs`).
 
         Raises: 
             ValueError: If no formulas are provided for CNF translation.
@@ -1018,7 +1023,8 @@ class Solver(Generic[T, I, O]):
             stype=stype,
             formulas=formulas, 
             variables=var_list, 
-            tactic=tactic
+            tactic=tactic,
+            **(compile_options or {}),
         )
         if new_aux_vars:
             aux_vars = aux_vars or set()

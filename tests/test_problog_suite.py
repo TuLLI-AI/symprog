@@ -28,7 +28,7 @@ KNOWN_FAILURES: dict[str, str] = {}
 
 # Correct, but slow: run with PROBLOG_SUITE_SLOW=1.
 SLOW = {
-    "problog/generated.pl": "about 40s to compile",
+    "problog/generated.pl": "about 40s, mostly inference: 54 queries, one SDD pass each",
     "regress/chain_source.pl": "about 10s: unrolled closure over a cyclic graph",
     "regress/chain_target.pl": "about 10s: unrolled closure over a cyclic graph",
 }

@@ -10,7 +10,48 @@ from contextlib import redirect_stdout
 from ..semiring import ProductSemiring
 from ..mapper import SymbolicMapper, MapperRegistry, ModelOutput
 
-__all__ = ["SddMapper"]
+__all__ = ["SddMapper", "cnf_var_order"]
+
+
+def cnf_var_order(dimacs: str, var_count: int, heuristic: str = "min-degree") -> list[int]:
+    """A variable order for a vtree: a greedy elimination order of the CNF's primal
+    graph (variables are adjacent when they share a clause), eliminating at each step
+    the variable of fewest neighbours ("min-degree") or the one whose elimination adds
+    the fewest fill-in edges ("min-fill"). Variables without neighbours (in no clause,
+    or only in unit clauses) come last.
+    """
+    if heuristic not in ("min-degree", "min-fill"):
+        raise ValueError(f"Unknown variable order heuristic: {heuristic!r}")
+    adj: dict[int, set[int]] = {v: set() for v in range(1, var_count + 1)}
+    for line in dimacs.splitlines():
+        line = line.strip()
+        if not line or line[0] in "cp%":
+            continue
+        clause = [abs(int(t)) for t in line.split() if t != "0"]
+        for a in clause:
+            adj[a].update(b for b in clause if b != a)
+
+    def cost(v: int) -> int:
+        if heuristic == "min-degree":
+            return len(adj[v])
+        nbrs = list(adj[v])
+        return sum(
+            1 for i, a in enumerate(nbrs) for b in nbrs[i + 1:] if b not in adj[a]
+        )
+
+    isolated = sorted(v for v, nbrs in adj.items() if not nbrs)
+    for v in isolated:
+        del adj[v]
+    order, remaining = [], set(adj)
+    while remaining:
+        v = min(remaining, key=lambda u: (cost(u), u))
+        nbrs = adj.pop(v)
+        for a in nbrs:
+            adj[a].discard(v)
+            adj[a].update(b for b in nbrs if b != a)
+        remaining.discard(v)
+        order.append(v)
+    return order + isolated
 
 @MapperRegistry(name = "sdd")
 class SddMapper(SymbolicMapper[SddNode]):
@@ -446,16 +487,56 @@ class SddMapper(SymbolicMapper[SddNode]):
         return output
 
 
-    def load_dimacs(self, dimacs: str) -> SddNode:
-        """Creates a SymbolicMapper instance from a DIMACS file.
-        
+    def load_dimacs(
+        self,
+        dimacs: str,
+        vtree: str = "balanced",
+        var_order: str = "natural",
+        search_period: int = -1,
+        post_minimize: bool = False,
+    ) -> SddNode:
+        """Compiles a DIMACS CNF into an SDD with the SDD package's CNF compiler, which
+        conjoins the clauses bottom-up by their position in the vtree.
+
         Arguments:
             dimacs: The DIMACS string containing the formula.
-
+            vtree: The shape of the initial vtree: "balanced", "right", "left",
+                "vertical" or "random".
+            var_order: The left-to-right order of variables in the initial vtree:
+                "natural" (DIMACS numbering) or "min-degree"/"min-fill" (a greedy
+                elimination order of the CNF's primal graph; see `cnf_var_order`).
+            search_period: -1 (default) minimizes the vtree dynamically while compiling,
+                as the SDD manager's auto-minimize does; K > 0 instead runs a limited
+                vtree search after every K clauses, and 0 never searches.
+            post_minimize: Whether to run a full vtree search after compilation.
         """
-        with redirect_stdout(io.StringIO()):
-            mgr, root = SddManager.from_cnf_string(dimacs)
-        
+        from pysdd.sdd import CompilerOptions, Fnf, Vtree
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
+            path = os.path.join(tmp, "program.cnf")
+            with open(path, "w") as f:
+                f.write(dimacs)
+            fnf = Fnf.from_cnf_file(path.encode())
+        n = fnf.var_count
+        if n == 0:
+            ## no clauses (e.g., Tseitin removed a tautology): the formula is valid, and
+            ## a vtree over no variables is not allowed
+            names = sorted(str(v) for v in self.var_list)
+            self.manager = SddManager(var_count=max(len(names), 1), auto_gc_and_minimize=True)
+            self._sym_map = {name: self.manager[i + 1] for i, name in enumerate(names)}
+            self._quantified_vars = set()
+            return (self.manager.true(), set())
+        order = None if var_order == "natural" else cnf_var_order(dimacs, n, var_order)
+        mgr = SddManager.from_vtree(Vtree(var_count=n, var_order=order, vtree_type=vtree))
+        mgr.set_options(CompilerOptions(vtree_search_mode=search_period))
+        root = mgr.fnf_to_sdd(fnf)
+        root.ref()
+        if post_minimize:
+            mgr.minimize()
+        mgr.auto_gc_and_minimize_on()
+
         self.manager = mgr
         self._sym_map = {}
         extra_vars = set()
@@ -471,7 +552,10 @@ class SddMapper(SymbolicMapper[SddNode]):
                     extra_ids.add(var_id)
 
         for vid in extra_ids:
-            root = self.manager.exists(vid, root)
+            quantified = self.manager.exists(vid, root)
+            quantified.ref()
+            root.deref()
+            root = quantified
         self._quantified_vars = extra_vars
 
         ## variables that do not occur in the CNF (e.g., removed with tautological

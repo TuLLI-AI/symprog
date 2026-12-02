@@ -82,6 +82,13 @@ class ModelingLanguage(UtilBase, Generic[T]):
         """
         raise NotImplementedError
     
+    def covers(self, atoms: set[str]) -> bool:
+        """Whether the solver last built by `semantics` can answer queries and evidence
+        on `atoms`. Languages that compile only the part of a program relevant to its
+        queries (see `PLPLanguage`) return False for atoms outside that part, and the
+        program's solver is then rebuilt with `semantics(program, roots=atoms)`."""
+        return True
+
     @abstractmethod 
     def semantics(self, program) -> Solver:
         """Main method for building semantic representations and other computational graphs of the 
@@ -248,6 +255,17 @@ class ProbabilisticProgram:
         if self._solver is None:
             self._solver = self._language.semantics(self._prog_str)
 
+    def _cover(self, literals: set[str]) -> None:
+        """Rebuilds the solver if it was compiled without some atom of `literals`
+        (queries or evidence), keeping its weights (see `ModelingLanguage.covers`)."""
+        atoms = {str(l).replace("~", "").strip() for l in literals}
+        if self._language.covers(atoms):
+            return
+        old = self._solver
+        self._solver = self._language.semantics(self._prog_str, roots=atoms)  # type: ignore
+        if old is not None and old._weights is not None:
+            self._solver._weights = old._weights
+
     def sample(self, k: int = 3000) -> dict[str, float | dict[str, float]]:
         """Samples the program `k` times and returns the distribution of return values.
         
@@ -315,10 +333,12 @@ class ProbabilisticProgram:
 
         return evidence_literals, query_literals
 
-    def _per_query(self, fn: Callable, mode: str, **kwargs) -> Any:
-        """Calls `fn` (e.g., `solver.query`) with the program and provided evidence, once per
-        query literal. Returns a single result for at most one query, otherwise a list."""
+    def _per_query(self, method: str, mode: str, **kwargs) -> Any:
+        """Calls the solver's `method` (e.g., "query") with the program and provided evidence,
+        once per query literal. Returns a single result for at most one query, otherwise a list."""
         evidence_literals, query_literals = self._prepare_evidence(**kwargs)
+        self._cover(evidence_literals | query_literals)
+        fn = getattr(self.solver, method)
         kwargs.pop("queries", None)
         kwargs["evidence"] = evidence_literals
 
@@ -351,7 +371,7 @@ class ProbabilisticProgram:
         self._build_semantics()
         assert self.solver is not None, "Solver not built correctly"
 
-        return self._per_query(self.solver.gradient, mode, **kwargs)
+        return self._per_query("gradient", mode, **kwargs)
     
     def inference(self, mode: str = 'Prob', **kwargs) -> SolverOut | list[SolverOut]:
         """Main method for performing inference on the program. Relies on the underlying `solver`
@@ -375,7 +395,7 @@ class ProbabilisticProgram:
         self._build_semantics()
         assert self.solver is not None, "Solver not built correctly"
 
-        return self._per_query(self.solver.query, mode, **kwargs)
+        return self._per_query("query", mode, **kwargs)
     
     def tensorize(self, mode: str = 'Prob', **kwargs) -> Any:
         """Main method for performing tensorization of the program. This can be used to convert the 
@@ -393,6 +413,7 @@ class ProbabilisticProgram:
         self._build_semantics()
         assert self.solver is not None, "Solver not built correctly"
         evidence_literals, query_literals = self._prepare_evidence(**kwargs)
+        self._cover(evidence_literals | query_literals)
         kwargs.pop("queries", None)
         kwargs["evidence"] = evidence_literals
         kwargs["query"] = query_literals

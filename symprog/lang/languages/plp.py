@@ -1025,8 +1025,9 @@ class PLPSemantics(ast.NodeVisitor):
       - evidence: sampler assignments with IfExp like `a = ... if False else True`
     """
 
-    def __init__(self, mapper):
+    def __init__(self, mapper, keep: set[str] | None = None):
         self.mapper = mapper
+        self.keep = keep  # derived atoms whose rules are encoded (None: all)
         self._formulas = []
         self._conditionals = []
         self._categoricals = []
@@ -1088,6 +1089,8 @@ class PLPSemantics(ast.NodeVisitor):
         # rule assignment: b = <bool_expr> → biconditional b <-> rhs
         # ast.Constant excluded: fixpoint init `head = False` must not create head ↔ False
         if isinstance(val, (ast.BoolOp, ast.UnaryOp, ast.Name)):
+            if self.keep is not None and name not in self.keep:
+                return
             lhs = extract_cond(self.mapper, test=ast.Name(id=name, ctx=ast.Load()), relax=True)
             rhs = extract_cond(self.mapper, test=val, relax=True)
             self._formulas.append(self.mapper.Biconditional(lhs, rhs))
@@ -1842,8 +1845,42 @@ class PLPLanguage(ASTModelingLanguage):
     for additional features to be added in the future.
     
     """
-    def __init__(self, **solver_kwargs):
+    COMPILE_MODES = ("direct", "cnf")
+
+    def __init__(
+        self,
+        compile: str = "direct",
+        compile_options: dict | None = None,
+        prune: bool = False,
+        **solver_kwargs,
+    ):
+        """
+        Arguments:
+            prune: Whether to compile only the rules that the program's queries and
+                evidence depend on (as ProbLog grounds from its queries), instead of the
+                whole program (the default). Probabilistic facts are always kept, so
+                weights and gradients cover every fact. The circuit is then specific to
+                the queries: a query or evidence outside the compiled part rebuilds the
+                solver, and tensorized modules or `as_function` results built earlier
+                cover only the old part.
+            compile: How the program's formula is compiled into the solver's circuit.
+                "direct" (the default) applies the solver's operations to the formula
+                as built, so an SDD is minimized on the fly; "cnf" instead translates
+                the formula to CNF (Tseitin, via Z3) and compiles that with the SDD
+                package's CNF compiler, which conjoins clauses bottom-up by vtree.
+            compile_options: For "cnf", options of `SddMapper.load_dimacs`:
+                `vtree`, `var_order`, `search_period` and `post_minimize`.
+            **solver_kwargs: Passed to the `Solver`.
+        """
+        if compile not in self.COMPILE_MODES:
+            raise ValueError(f"compile must be one of {self.COMPILE_MODES}, not {compile!r}")
+        if compile_options and compile != "cnf":
+            raise ValueError("compile_options apply only to compile='cnf'")
         super().__init__(**solver_kwargs)     
+        self.compile = compile
+        self.compile_options = dict(compile_options or {})
+        self.prune = prune
+        self._compiled = None  # derived atoms encoded by the last `semantics` (None: all)
         self._variable_weights = {}
         self._deterministic_vars = set()
         self._categoricals = set() 
@@ -1900,6 +1937,7 @@ class PLPLanguage(ASTModelingLanguage):
         """
         ## validate general correctness and safety
         ProgramValidator().visit(tree)
+        self._compiled = None
 
         ## perform grounding (if first-order constructs used)
         grounder = PLPGroundingTransformer()
@@ -1933,7 +1971,36 @@ class PLPLanguage(ASTModelingLanguage):
 
         return tree
 
-    def semantics(self, program):
+    def covers(self, atoms: set[str]) -> bool:
+        return self._compiled is None or all(
+            a in self._compiled or a in self._variable_weights or a not in self.variables
+            for a in atoms
+        )
+
+    @staticmethod
+    def _relevant(program: str, roots: set[str]) -> set[str]:
+        """The atoms that `roots` depend on through rule definitions (`roots` included)."""
+        deps: dict[str, set[str]] = {}
+        for node in ast.walk(ast.parse(program)):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and isinstance(node.value, (ast.BoolOp, ast.UnaryOp, ast.Name))
+            ):
+                deps.setdefault(node.targets[0].id, set()).update(
+                    n.id for n in ast.walk(node.value) if isinstance(n, ast.Name)
+                )
+        seen, stack = set(), list(roots)
+        while stack:
+            atom = stack.pop()
+            if atom in seen:
+                continue
+            seen.add(atom)
+            stack.extend(d for d in deps.get(atom, ()) if d not in seen)
+        return seen
+
+    def semantics(self, program, roots: set[str] | None = None):
         """Executes the transformed AST of the input program and returns the result. 
         
         Arguments: 
@@ -1945,10 +2012,38 @@ class PLPLanguage(ASTModelingLanguage):
             this will be a boolean value indicating whether the constraints are satisfied.
         
         """
-        ## collect solver variables 
-        vars = [str(v) for v in self.variables]
+        ## the derived atoms to encode: those the queries and evidence depend on
+        if roots is not None or not self.prune:
+            roots = None if not self.prune else set(roots) | self._roots()
+        else:
+            roots = self._roots() or None
+        keep = None if roots is None else self._relevant(program, roots)
+        if keep is not None and self._compiled is not None:
+            keep |= self._compiled
+        self._compiled = keep
+
+        ## collect solver variables (every probabilistic fact, so weights are complete)
+        vars = [
+            str(v) for v in self.variables
+            if keep is None or v in self._variable_weights or v in keep
+            or v in self._categorical_vars()
+        ]
         aux_vars = set([i for i in vars if i not in self._variable_weights])
         categoricals = set(itertools.chain(*self._categoricals))
+
+        if self.compile == "cnf":
+            ## build the formulas in Z3, then compile their CNF
+            from symprog.solvers.mapper import MapperRegistry
+            formulas = self._formulas(program, MapperRegistry.build_instance("z3", var_list=vars), vars, keep)
+            return Solver.from_cnf(
+                var_list=vars, # type: ignore
+                var_weights=self.variable_weights, # type: ignore
+                aux_vars=aux_vars, # type: ignore
+                categoricals=categoricals, # type: ignore
+                formulas=formulas, # type: ignore
+                compile_options=self.compile_options,
+                **self.solver_kwargs, # type: ignore
+            )
 
         ## initialize variables 
         solver = Solver.from_kwargs(
@@ -1958,20 +2053,26 @@ class PLPLanguage(ASTModelingLanguage):
             categoricals=categoricals, # type: ignore
             **self.solver_kwargs, # type: ignore 
         )
+        solver.add(self._formulas(program, solver.solver, vars, keep))
+        return solver
 
-        ## build the program formula 
-        mapper = solver.solver
-        semantics = PLPSemantics(mapper)
-        tree = ast.parse(program)
-        semantics.visit(tree)
+    def _roots(self) -> set[str]:
+        """The atoms of the program's queries and evidence."""
+        return {l.replace("~", "") for l in self._query_literals | self._evidence_literals}
 
-        ## add formulas (biconditionals from rules + exactly-one from ADs)
+    def _categorical_vars(self) -> set[str]:
+        return set(itertools.chain(*self._categoricals))
+
+    @staticmethod
+    def _formulas(program, mapper, vars, keep=None):
+        """The program's formulas in `mapper`: biconditionals from the rules of the
+        derived atoms in `keep` (all, if None) and exactly-one constraints from ADs."""
+        semantics = PLPSemantics(mapper, keep)
+        semantics.visit(ast.parse(program))
         formulas = semantics.formulas
         if not formulas and vars:
             ## a program of facts alone has no constraints: add a tautology so the
             ## solver still has a formula to build over
             sym = mapper.Symbol(sorted(vars)[0], return_val=True)
             formulas = [mapper.Or(sym, mapper.Not(sym))]
-        solver.add(formulas)
-        
-        return solver
+        return formulas
