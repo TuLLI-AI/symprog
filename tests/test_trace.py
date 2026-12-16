@@ -13,8 +13,13 @@ MODES = {
     "Count": sum,
     "Viterbi": max,
     "Fuzzy": max,
-    "LogProb": lambda xs: math.log(sum(math.exp(x) for x in xs)),
+    "LogProb": lambda xs: _log_sum_exp(xs),
 }
+
+def _log_sum_exp(xs):
+    ## impossible nodes (e.g., ruled out by a query) have log probability -inf
+    total = sum(math.exp(x) for x in xs)
+    return math.log(total) if total > 0 else -math.inf
 
 def _first(v):
     v = v[0] if isinstance(v, tuple) else v

@@ -27,6 +27,7 @@ ALLOWED_CALLS = {
     "Or", 
     "Biconditional", 
     "Xor", 
+    "OneOf",
     "Not", 
     "observe", 
     "evidence",
