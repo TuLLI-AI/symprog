@@ -1,6 +1,7 @@
 import ast
 import itertools
 import copy
+import re
 from platform import node
 from unittest.mock import call
 import numpy as np
@@ -8,6 +9,7 @@ from typing import Any, Callable
 from types import ModuleType
 
 from .utils import (
+    ALLOWED_CALLS,
     ProgramValidator, 
     extract_cond, 
     make_sampler,
@@ -50,8 +52,14 @@ class GroundingTransformer(ast.NodeTransformer):
             A dictionary mapping function names to their weight tables, where 
             each weight table is a dictionary mapping variable names to weights. 
         all_predicates: 
-            A set of all predicate names encountered in the program, used for 
-            merging predicate and function weight tables.
+            A set of all one-argument predicate names encountered in the program, used 
+            for merging predicate and function weight tables.
+        relation_atoms: 
+            The ground atoms of predicates with several arguments, e.g., `at__r1__c1` for 
+            `at(r1, c1)`. These have no weight tables, and get the default weight.
+        choices: 
+            The groups of ground atoms introduced by `OneOf`, each a single categorical 
+            choice: exactly one atom of the group is true.
     
     """
     def __init__(self) -> None:
@@ -60,6 +68,8 @@ class GroundingTransformer(ast.NodeTransformer):
         self.predicate_weights = {}
         self.function_weights = {}
         self.all_predicates = set()
+        self.relation_atoms = set()
+        self.choices = []
         self._emitted_samplers = set()
 
     def _merged_weights(self) -> dict[str, dict[str, float]]:
@@ -92,7 +102,61 @@ class GroundingTransformer(ast.NodeTransformer):
             for type_name in self.domains:
                 for var in self.domains[type_name]:
                     weights[f"{pred}__{var}"] = table.get(var, 0.5)
+        for atom in sorted(self.relation_atoms):
+            weights[atom] = 0.5
+        for group in self.choices:
+            weights.update(self._choice_weights(group))
         return weights
+
+    @property
+    def categoricals(self) -> set[str]:
+        """The ground atoms that are options of a `OneOf` choice."""
+        return {atom for group in self.choices for atom in group}
+
+    def _choice_weights(self, group: list[str]) -> dict[str, float]:
+        """The probability of each option of a `OneOf` choice. Uniform, unless the 
+        program gives a weight to every option.
+
+        Arguments: 
+            group: The ground atoms of the choice. 
+        Raises: 
+            ValueError: If only some options have weights, or the weights do not sum to 1.
+        """
+        merged = self._merged_weights()
+        given = {}
+        for atom in group:
+            pred, option = atom.split("__", 1)
+            if option in merged.get(pred, {}):
+                given[atom] = merged[pred][option]
+        if not given:
+            return {atom: 1.0 / len(group) for atom in group}
+        if len(given) < len(group):
+            missing = ", ".join(atom for atom in group if atom not in given)
+            raise ValueError(f"OneOf needs a weight for every option or for none, missing: {missing}")
+        if abs(sum(given.values()) - 1.0) > 1e-6:
+            raise ValueError(f"The weights of a OneOf must sum to 1, got {sum(given.values()):g} for: {', '.join(group)}")
+        return given
+
+    def add_choice_samplers(self, tree: ast.AST) -> ast.AST:
+        """Makes the sampling program draw one option for each `OneOf`, replacing the 
+        independent samplers of its atoms. The draws come first in the program, since 
+        formulas before the `OneOf` may use its atoms."""
+        categoricals = self.categoricals
+        if not categoricals:
+            return tree
+        body = [
+            stmt for stmt in tree.body[0].body
+            if not (isinstance(stmt, ast.Assign) and stmt.targets[0].id in categoricals)
+        ]
+        draws = []
+        for group in self.choices:
+            weights = self._choice_weights(group)
+            options = ", ".join(group) + ("," if len(group) == 1 else "")
+            probabilities = [weights[atom] for atom in group]
+            draws += ast.parse(f"{options} = np.random.multinomial(1, {probabilities}) == 1").body
+        start = 1 if ast.get_docstring(tree.body[0]) is not None else 0
+        tree.body[0].body = body[:start] + draws + body[start:]
+        return tree
     
     def visit_AnnAssign(self, node):
         assert isinstance(node.target, ast.Name)
@@ -101,6 +165,7 @@ class GroundingTransformer(ast.NodeTransformer):
         # handle condition: before anything else
         if name == "condition":
             ann = node.annotation
+            self._reject_nested_choice(ann)
             ## ground exactly like a body formula (so aggregates such as Xor(e(X))
             ## expand over the domain and constants such as s(a) become s__a),
             ## then conjoin the ground instances into a single condition.
@@ -218,6 +283,59 @@ class GroundingTransformer(ast.NodeTransformer):
         return stmts
 
 
+    @staticmethod
+    def _is_choice(node: ast.AST) -> bool:
+        """Is this a call to `OneOf`?"""
+        return isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "OneOf"
+
+    def _reject_nested_choice(self, node: ast.AST) -> None:
+        """`OneOf` declares a choice, so it cannot be a part of a formula or condition."""
+        if any(self._is_choice(child) for child in ast.walk(node)):
+            raise ValueError(
+                "OneOf declares a choice and must be a statement of its own. Use Xor for "
+                "'exactly one' inside formulas and conditions."
+            )
+
+    def _ground_choice(self, call: ast.Call) -> list[ast.stmt]:
+        """OneOf(at(R, D), D) → Xor(at__r1__d1, at__r1__d2, ...), for each r1 of type R.
+        
+        The atoms of each group become the options of one categorical choice, rather than
+        independent variables.
+        """
+        valid = (
+            len(call.args) == 2 and not call.keywords
+            and isinstance(call.args[0], ast.Call)
+            and isinstance(call.args[1], ast.Name) and call.args[1].id in self.domains
+            and call.args[1].id in self._find_type_vars(call.args[0])
+        )
+        if not valid:
+            raise ValueError(
+                "OneOf takes a predicate and the type to choose from, declared beforehand, "
+                "e.g., OneOf(color(N, C), C)."
+            )
+        atom, option_type = call.args[0], call.args[1].id
+        self._reject_nested_choice(atom)
+
+        stmts = []
+        for substitution in self._enumerate_substitutions(self._find_type_vars(atom) - {option_type}):
+            options = [
+                _GroundSubstituter({**substitution, option_type: option}, self).visit(copy.deepcopy(atom))
+                for option in self.domains[option_type]
+            ]
+            group = [option.id for option in options]
+            repeated = self.categoricals.intersection(group)
+            if repeated:
+                raise ValueError(
+                    f"{sorted(repeated)[0]} is already an option of another OneOf. Use Xor for "
+                    "further 'exactly one' constraints."
+                )
+            self.choices.append(group)
+            self._emitted_samplers.update(group)
+            stmts.append(ast.Expr(value=ast.Call(
+                func=ast.Name(id="Xor", ctx=ast.Load()), args=options, keywords=[],
+            )))
+        return stmts
+
     def _get_weight(self, ground_name: str) -> float:
         """Look up weight for a ground variable like s__a, defaults to 0.5 when
         the variable is not found. 
@@ -236,6 +354,11 @@ class GroundingTransformer(ast.NodeTransformer):
     def visit_Expr(self, node):
         if not isinstance(node.value, (ast.BoolOp, ast.UnaryOp, ast.Call)):
             return node
+
+        ## declarations of categorical choices
+        if self._is_choice(node.value):
+            return self._ground_choice(node.value)
+        self._reject_nested_choice(node.value)
         
         ## detect aggregates like And(X) and ground them
         if self._is_aggregate(node.value):
@@ -316,8 +439,11 @@ class _GroundSubstituter(ast.NodeTransformer):
         if not has_substitution:
             return node
 
-        self.grounding.all_predicates.add(pred)
         ground_name = f"{pred}__{'__'.join(grounded_args)}"
+        if len(grounded_args) == 1:
+            self.grounding.all_predicates.add(pred)
+        else:
+            self.grounding.relation_atoms.add(ground_name)
         return ast.Name(id=ground_name, ctx=ast.Load())
 
 
@@ -555,11 +681,36 @@ class ConstraintLanguage(ASTModelingLanguage):
         - constraints are specified as boolean formulas in the middle
         - conditioning statements are specified at the end with the "condition:" 
         prefix.
+
+    Variables are independent by default. `OneOf` declares a categorical choice instead, 
+    i.e., that exactly one option is true, with probabilities that sum to 1 (uniform, 
+    unless given): 
+
+    ```python
+        @Parser(language="constraint")
+        def my_program():
+            n1: N; n2: N
+            red: C; blue: C
+            OneOf(color(N, C), C)                   # choose a color for each node
+            not (color(n1, C) and color(n2, C))     # the nodes have different colors
+    ```
+    Unlike `Xor`, which asks whether independent variables happen to have exactly one 
+    true among them, this does not change the probability of the program.
+
+    Queries and evidence are written as in the program, with `~` for negation: 
+
+    ```python
+        my_program.inference(query={"color(n1, red)"}, evidence={"~color(n2, red)"})
+    ```
+    In the solver (e.g., in `weight_names`), the variable for this atom is `color__n1__red`, 
+    which is accepted as well.
     
     """
     def __init__(self, **solver_kwargs) -> None:
         super().__init__(**solver_kwargs) 
         self._variable_weights = {}
+        self._choices = []
+        self._has_condition = False
 
     @property 
     def glbs(self) -> dict[str, ModuleType | Callable]:
@@ -592,6 +743,49 @@ class ConstraintLanguage(ASTModelingLanguage):
         """
         return set(self._variable_weights.keys())
 
+    @property
+    def _choice_atoms(self) -> set[str]:
+        """The ground atoms that are options of a `OneOf` choice."""
+        return {atom for group in self._choices for atom in group}
+
+    def normalize_literals(self, literals: str) -> str:
+        """Maps ground atoms to their variable names, e.g., `~at(r1, c2)` → `~at__r1__c2`. 
+
+        Arguments: 
+            literals: One or more literals, separated by spaces. 
+        """
+        def ground_name(match: re.Match) -> str:
+            pred, args = match.groups()
+            if pred in ALLOWED_CALLS:
+                return match.group(0)
+            return "__".join([pred, *(arg.strip() for arg in args.split(","))])
+
+        return re.sub(r"(\w+)\(\s*(\w+(?:\s*,\s*\w+)*)\s*\)", ground_name, literals)
+
+    def validate_inference(self, evidence: set[str], query: set[str], **kwargs) -> None:
+        """Rejects inferences that would be normalized incorrectly for `OneOf` choices.
+        
+        Evidence replaces the weight of a literal by 1. That conditions on an independent 
+        variable or on a chosen option, but ruling out an option also changes the 
+        probabilities of the others. This cancels out if there is a query or a `condition:`.
+
+        Arguments: 
+            evidence: The evidence literals.
+            query: The query literals.
+        Raises: 
+            ValueError: If the inference is not supported for programs with `OneOf`.
+        """
+        if not self._choices:
+            return
+        if kwargs.get("conditional") is not None:
+            raise ValueError("Programs with OneOf need their condition in the program (`condition: ...`).")
+        ruled_out = {str(e).replace("~", "").strip() for e in evidence if "~" in str(e)} & self._choice_atoms
+        if ruled_out and not query and not self._has_condition:
+            raise ValueError(
+                f"Evidence against an option of a OneOf ({', '.join(sorted(ruled_out))}) is only supported "
+                "together with a query. Use `condition: not ...` in the program instead."
+            )
+
     def parse(self, tree: ast.AST) -> ast.AST:
         """Transforms the raw AST of the input program to a Python AST that can be executed. 
         Serves as the foundation of the transformation pipeline for the constraint language.
@@ -609,6 +803,8 @@ class ConstraintLanguage(ASTModelingLanguage):
         tree = grounder.visit(tree)
         for name, weight in grounder.ground_variable_weights().items():
             self._variable_weights[name] = weight
+        self._choices = grounder.choices
+        tree = grounder.add_choice_samplers(tree)
 
         ## transform the program to executable Python
         transformer = ConstraintTransformer(self._variable_weights)
@@ -655,10 +851,13 @@ class ConstraintLanguage(ASTModelingLanguage):
         vars = [str(v) for v in var_weights.keys()]
 
         ## build the solver and mapper 
+        solver_kwargs = dict(self.solver_kwargs)
+        categoricals = self._choice_atoms | set(solver_kwargs.pop("categoricals", None) or ())
         solver = Solver.from_kwargs(
             var_list=vars, # type: ignore 
             var_weights=var_weights, # type: ignore 
-            **self.solver_kwargs, # type: ignore
+            categoricals=categoricals or None, # type: ignore
+            **solver_kwargs, # type: ignore
         )
 
         ## build the core formula using solver mapper 
@@ -674,7 +873,14 @@ class ConstraintLanguage(ASTModelingLanguage):
                 raise ValueError(
                     "Multiple conditionals not supported yet, manually conjoin."
                 )
-            solver.add_conditional(semantics.conditionals[0])
+            ## the options of a `OneOf` are exclusive under the condition as well: without
+            ## this, the probability of the condition would count impossible cases
+            conditional = semantics.conditionals[0]
+            for group in self._choices:
+                exactly_one = build_nary_xor([ast.Name(id=atom, ctx=ast.Load()) for atom in group])
+                conditional = mapper.And(conditional, extract_cond(mapper, test=exactly_one))
+            solver.add_conditional(conditional)
+        self._has_condition = bool(semantics.conditionals)
 
         return solver 
     

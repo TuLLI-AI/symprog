@@ -71,7 +71,15 @@ class ModelingLanguage(UtilBase, Generic[T]):
     @property 
     def query_literals(self) -> set[str]:
         return set()
-    
+
+    def normalize_literals(self, literals: str) -> str:
+        """Maps the literals in a query or evidence string to the variable names used by the 
+        solver. By default, they are assumed to be the same. 
+
+        Arguments: 
+            literals: One or more literals, separated by spaces. 
+        """
+        return literals
 
     @abstractmethod 
     def parse(self, tree: T) -> T:
@@ -298,11 +306,12 @@ class ProbabilisticProgram:
             )
         
         ## program evidence and provided evidence 
+        normalize = self._language.normalize_literals
         evidence = kwargs.get("evidence", set())
         if not isinstance(evidence, set):
-            evidence = set([e.strip() for e in evidence.split(" ")])
+            evidence = set([e.strip() for e in normalize(evidence).split(" ")])
         program_evidence = self._language.evidence_literals
-        evidence_literals = set(str(e) for e in evidence) | set(
+        evidence_literals = set(normalize(str(e)) for e in evidence) | set(
             str(e) for e in program_evidence
         )
 
@@ -312,11 +321,16 @@ class ProbabilisticProgram:
         for key in ("query", "queries"):
             provided = kwargs.get(key) or set()
             if isinstance(provided, str):
-                provided = set(q.strip() for q in provided.split(" ") if q.strip())
+                provided = set(q.strip() for q in normalize(provided).split(" ") if q.strip())
             queries |= set(provided)
-        query_literals = set(str(q) for q in queries) | set(
+        query_literals = set(normalize(str(q)) for q in queries) | set(
             str(q) for q in program_queries
         )
+
+        ## languages can reject inferences that they do not support
+        validate = getattr(self._language, "validate_inference", None)
+        if validate is not None:
+            validate(evidence_literals, query_literals, conditional=kwargs.get("conditional"))
 
         return evidence_literals, query_literals
 
