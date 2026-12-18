@@ -318,7 +318,7 @@ def test_ad_uniform_9():
 
 
 # ---------------------------------------------------------------------------
-# [PARTIAL] 12. Multi-valued variable via AD — earthquake severity
+# [OK] 12. Multi-valued variable via AD — earthquake severity (was PARTIAL)
 # ---------------------------------------------------------------------------
 # ProbLog (02_bayes.html example 4):
 #   0.01::earthquake(heavy); 0.19::earthquake(mild); 0.8::earthquake(none).
@@ -329,10 +329,9 @@ def test_ad_uniform_9():
 #   0.30::alarm :- \+burglary, earthquake(heavy).
 #   query(alarm).
 #
-# PARTIAL — ProbLog allows parameterised AD atoms (`earthquake(heavy)` etc.).
-# This language only supports plain-Name AD atoms, so the earthquake states
-# must be renamed.  The logic is otherwise identical.
-# (LIM-3: _parse_head does not accept nested subscripts in AD position.)
+# FIXED (LIM-3): AD atoms may now have arguments, `earthquake[heavy, 0.01] | ...`,
+# as in test_earthquake_multivalued_ad_parameterised. The renamed-atom version
+# below still works.
 
 def test_earthquake_multivalued_ad():
     @Parser(language="plp")
@@ -355,6 +354,23 @@ def test_earthquake_multivalued_ad():
     assert prob(prog) == pytest.approx(0.57395, abs=1e-4)
 
 
+def test_earthquake_multivalued_ad_parameterised():
+    @Parser(language="plp")
+    def prog():
+        burglary: 0.7
+        earthquake[heavy, 0.01] | earthquake[mild, 0.19] | earthquake[none, 0.8]
+
+        alarm[0.90] :- burglary & earthquake[heavy]
+        alarm[0.85] :- burglary & earthquake[mild]
+        alarm[0.80] :- burglary & earthquake[none]
+        alarm[0.10] :- ~burglary & earthquake[mild]
+        alarm[0.30] :- ~burglary & earthquake[heavy]
+
+        query(alarm)
+
+    assert prob(prog) == pytest.approx(0.57395, abs=1e-4)
+
+
 # ===========================================================================
 # FIRST-ORDER PROGRAMS (NON-RECURSIVE)
 # ===========================================================================
@@ -366,34 +382,34 @@ def test_earthquake_multivalued_ad():
 #   0.3::e1(X,Y) :- a1(X,Z), b1(Z,Y).   % one path → 0.3
 #   0.3::e2(X,Y) :- a2(X,Z), b2(Z,Y).   % two paths → 1-(1-0.3)² = 0.51
 
-# def test_intermediate_join():
-#     @Parser(language="plp")
-#     def prog():
-#         a1[n1, n2]: 1.0
-#         b1[n2, n4]: 1.0
+def test_intermediate_join():
+    @Parser(language="plp")
+    def prog():
+        a1[n1, n2]: 1.0
+        b1[n2, n4]: 1.0
 
-#         a2[n1, n2]: 1.0; a2[n1, n3]: 1.0
-#         b2[n2, n4]: 1.0; b2[n3, n4]: 1.0
+        a2[n1, n2]: 1.0; a2[n1, n3]: 1.0
+        b2[n2, n4]: 1.0; b2[n3, n4]: 1.0
 
-#         e1[X, Y, 0.3] :- a1[X, Z] & b1[Z, Y]
-#         e2[X, Y, 0.3] :- a2[X, Z] & b2[Z, Y]
+        e1[X, Y, 0.3] :- a1[X, Z] & b1[Z, Y]
+        e2[X, Y, 0.3] :- a2[X, Z] & b2[Z, Y]
 
-#         query(e1[n1, n4])
+        query(e1[n1, n4])
 
-#     assert prob(prog) == pytest.approx(0.3, abs=1e-5)
+    assert prob(prog) == pytest.approx(0.3, abs=1e-5)
 
 
-# def test_intermediate_join_two_paths():
-#     @Parser(language="plp")
-#     def prog():
-#         a2[n1, n2]: 1.0; a2[n1, n3]: 1.0
-#         b2[n2, n4]: 1.0; b2[n3, n4]: 1.0
+def test_intermediate_join_two_paths():
+    @Parser(language="plp")
+    def prog():
+        a2[n1, n2]: 1.0; a2[n1, n3]: 1.0
+        b2[n2, n4]: 1.0; b2[n3, n4]: 1.0
 
-#         e2[X, Y, 0.3] :- a2[X, Z] & b2[Z, Y]
+        e2[X, Y, 0.3] :- a2[X, Z] & b2[Z, Y]
 
-#         query(e2[n1, n4])
+        query(e2[n1, n4])
 
-#     assert prob(prog) == pytest.approx(0.51, abs=1e-5)
+    assert prob(prog) == pytest.approx(0.51, abs=1e-5)
 
 
 # ---------------------------------------------------------------------------
@@ -785,7 +801,7 @@ def test_non_derivable_propositional_returns_zero():
 
 
 # ---------------------------------------------------------------------------
-# [BUG] 23. Smokers network — cyclic recursion (biconditional admits non-minimal models)
+# [OK] 23. Smokers network — cyclic recursion (was BUG-2)
 # ---------------------------------------------------------------------------
 # ProbLog (8_smokers_network.pl):
 #   smokes(X) :- stress(X).
@@ -793,41 +809,39 @@ def test_non_derivable_propositional_returns_zero():
 #   evidence(smokes(2),true).
 #   query(smokes(1)).  % 0.5088
 #
-# BUG-2 — cyclic mutual recursion (smokes[p1] ↔ ...smokes[p2]... and vice versa)
-# allows non-minimal stable models in the biconditional encoding.  WMC counts
-# worlds where (smokes[p1]=T, smokes[p2]=T) is a spurious fixpoint, inflating the
-# result.  ProbLog enforces the minimal Herbrand model; symprog gets 0.5354 vs 0.5088.
+# FIXED: BUG-2 — cyclic mutual recursion (smokes[p1] ↔ ...smokes[p2]... and vice versa)
+# allowed non-minimal models in the biconditional encoding (0.5354 vs 0.5088).
+# Recursive components are now unrolled to their least fixpoint
+# (PLPTransformer._make_unrolled_scc).
 
-# @pytest.mark.xfail(reason="Cyclic recursion: biconditional encoding admits non-minimal "
-#                            "stable models (BUG-2).  Gets 0.5354 instead of ProbLog's 0.5088.")
-# def test_smokers():
-#     @Parser(language="plp")
-#     def prog():
-#         person[p1]: 1.0; person[p2]: 1.0; person[p3]: 1.0; person[p4]: 1.0
+def test_smokers():
+    @Parser(language="plp")
+    def prog():
+        person[p1]: 1.0; person[p2]: 1.0; person[p3]: 1.0; person[p4]: 1.0
 
-#         friend[p1, p2]: 1.0
-#         friend[p2, p1]: 1.0
-#         friend[p2, p4]: 1.0
-#         friend[p3, p2]: 1.0
-#         friend[p4, p2]: 1.0
+        friend[p1, p2]: 1.0
+        friend[p2, p1]: 1.0
+        friend[p2, p4]: 1.0
+        friend[p3, p2]: 1.0
+        friend[p4, p2]: 1.0
 
-#         stress[X, 0.3] :- person[X]
-#         influences[X, Y, 0.2] :- person[X] & person[Y]
+        stress[X, 0.3] :- person[X]
+        influences[X, Y, 0.2] :- person[X] & person[Y]
 
-#         smokes[X] :- stress[X]
-#         smokes[X] :- friend[X, Y] & influences[Y, X] & smokes[Y]
+        smokes[X] :- stress[X]
+        smokes[X] :- friend[X, Y] & influences[Y, X] & smokes[Y]
 
-#         asthma[X, 0.4] :- smokes[X]
+        asthma[X, 0.4] :- smokes[X]
 
-#         evidence(smokes[p2], True)
-#         evidence(influences[p4, p2], False)
-#         query(smokes[p1])
+        evidence(smokes[p2], True)
+        evidence(influences[p4, p2], False)
+        query(smokes[p1])
 
-#     assert prob(prog) == pytest.approx(0.5087719, abs=1e-4)
+    assert prob(prog) == pytest.approx(0.5087719, abs=1e-4)
 
 
 # ---------------------------------------------------------------------------
-# [BUG] 24. Smokers — alternate encoding (direct weighted recursive rule)
+# [OK] 24. Smokers — alternate encoding (direct weighted recursive rule, was BUG-2)
 # ---------------------------------------------------------------------------
 # ProbLog (advars_smokers_alt.pl):
 #   smokes(X) :- stress(X).
@@ -835,32 +849,30 @@ def test_non_derivable_propositional_returns_zero():
 #   evidence(smokes(2),true).
 #   query(smokes(1)).  % 0.49796
 #
-# BUG-2 — same cyclic recursion issue as test 23.
+# FIXED: BUG-2 — same cyclic recursion issue as test 23.
 
-# @pytest.mark.xfail(reason="Cyclic recursion: biconditional encoding admits non-minimal "
-#                            "stable models (BUG-2).  Gets 0.5153 instead of ProbLog's 0.4980.")
-# def test_smokers_alt_encoding():
-#     @Parser(language="plp")
-#     def prog():
-#         person[p1]: 1.0; person[p2]: 1.0; person[p3]: 1.0; person[p4]: 1.0
+def test_smokers_alt_encoding():
+    @Parser(language="plp")
+    def prog():
+        person[p1]: 1.0; person[p2]: 1.0; person[p3]: 1.0; person[p4]: 1.0
 
-#         friend[p1, p2]: 1.0
-#         friend[p2, p1]: 1.0
-#         friend[p2, p4]: 1.0
-#         friend[p3, p2]: 1.0
-#         friend[p4, p2]: 1.0
+        friend[p1, p2]: 1.0
+        friend[p2, p1]: 1.0
+        friend[p2, p4]: 1.0
+        friend[p3, p2]: 1.0
+        friend[p4, p2]: 1.0
 
-#         stress[X, 0.3] :- person[X]
+        stress[X, 0.3] :- person[X]
 
-#         smokes[X] :- stress[X]
-#         smokes[X, 0.2] :- friend[X, Y] & smokes[Y]
+        smokes[X] :- stress[X]
+        smokes[X, 0.2] :- friend[X, Y] & smokes[Y]
 
-#         asthma[X, 0.4] :- smokes[X]
+        asthma[X, 0.4] :- smokes[X]
 
-#         evidence(smokes[p2], True)
-#         query(smokes[p1])
+        evidence(smokes[p2], True)
+        query(smokes[p1])
 
-#     assert prob(prog) == pytest.approx(0.49795533, abs=1e-4)
+    assert prob(prog) == pytest.approx(0.49795533, abs=1e-4)
 
 
 # ---------------------------------------------------------------------------
@@ -1042,12 +1054,12 @@ def test_negated_query_workaround():
 # ===========================================================================
 # STATUS (32 programs / 31 executable tests):
 #
-#   [OK]      1–23, 16b, 29-workaround   (basic facts, BNs, ADs, NAF,
+#   [OK]      1–25, 16b, 29-workaround   (basic facts, BNs, ADs, NAF,
 #                                          evidence, first-order, wildcards,
 #                                          inhibition, intercausal, osteoporosis)
 #   [PARTIAL] 12 (multivalued AD — atom renaming required)
 #             27 (cards manual — doublecard blocked by LIM-1 + LIM-3)
-#   [BUG]     22–25  (graph, smokers ×2, disease spread — BUG-1)
+#   [BUG]     none (BUG-1 and BUG-2 fixed; smokers ×2 now pass)
 #   [NO]      26 (HMM), 28 (packing), 30 (non-ground query), 31 (dynamic prob)
 #
 # BUG-1 (tests 22–25) — fixpoint-init biconditional
@@ -1055,13 +1067,19 @@ def test_negated_query_workaround():
 #   initialisation statements emitted by PLPTransformer._make_fixpoint_loop
 #   (`head = False` at the start of the while block).  These contradict the
 #   correct rule biconditionals from visit_While, forcing all recursive heads
-#   to False.  Tracked in TODO.md.
+#   to False.  Fixed.
+#
+# BUG-2 (tests 23–24) — positive cycles encoded as `head <-> body` admitted
+#   non-minimal models.  Fixed by unrolling each recursive component to its
+#   least fixpoint (PLPTransformer._make_unrolled_scc).
 #
 # Language limitations (LIM-*):
 #   LIM-1  No arithmetic in rule bodies (`is/2`, `<`, `>`, `\==`).
 #          Blocks: HMMs, temporal models, packing, cycle guard, C1<C2.
-#   LIM-2  No first-order ADs with a body guard (`H1[p];H2[p] <- cond`).
-#   LIM-3  Multi-argument parameterised AD heads — _parse_head rejects nested subscripts.
+#   LIM-2  FIXED: ADs with a body, ground or first order, are written
+#          `h1[X, 0.3] | h2[X, 0.7] <= body[X]` (ProbLog `0.3::h1(X); 0.7::h2(X) :- body(X)`).
+#          A first-order AD still needs a body binding its variables.
+#   LIM-3  FIXED: AD atoms may have arguments, `p[n1, 0.3] | p[n2, 0.4]`.
 #   LIM-4  FIXED: wildcard `_` now works in both rule bodies and query() calls.
 #          `query(pred[_])` expands to one ground query per domain element and
 #          returns a list of SolverOut objects.

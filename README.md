@@ -121,6 +121,23 @@ def inh():
 The same kinds of inference work here. For more examples see
 [`notebooks/languages.ipynb`](notebooks/languages.ipynb).
 
+By default plp compiles the whole program, so one circuit answers any query.
+For large programs, `prune=True` compiles only the rules that the program's queries
+and evidence depend on (as ProbLog does). This is often much faster, but the circuit
+is then specific to those queries, and asking about another atom recompiles it.
+Two settings control how the program is compiled to an SDD:
+
+```python
+Parser(language="plp")                    # default: build the SDD directly, minimizing on the fly
+Parser(language="plp", compile="cnf")     # Tseitin CNF (via Z3), then the SDD package's CNF compiler
+Parser(language="plp", compile="cnf",
+       compile_options=dict(vtree="right", var_order="min-fill"))
+```
+
+`compile="cnf"` often gives smaller circuits, but can be much slower when the CNF needs
+many auxiliary variables. `python -m tests.problog_suite.compile_bench` compares the
+options.
+
 ### Interactive console
 
 To try programs interactively, launch the console from a clone of the

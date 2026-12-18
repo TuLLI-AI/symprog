@@ -63,6 +63,27 @@ def _eval_numeric(node):
     return None
 
 
+class _Everything:
+    """A set containing every name: `_close_world` with it only folds constants."""
+
+    def __contains__(self, item):
+        return True
+
+
+def _substitute_names(node, mapping):
+    """A copy of `node` with each `Name` in `mapping` replaced by a constant (bool) or
+    another name (str)."""
+
+    class _Sub(ast.NodeTransformer):
+        def visit_Name(self, n):
+            if isinstance(n.ctx, ast.Load) and n.id in mapping:
+                v = mapping[n.id]
+                return ast.Constant(v) if isinstance(v, bool) else ast.Name(id=v, ctx=ast.Load())
+            return n
+
+    return _Sub().visit(copy.deepcopy(node))
+
+
 class PLPGroundingTransformer(ast.NodeTransformer):
     def __init__(self):
         self.predicate_domains = {}
@@ -70,6 +91,7 @@ class PLPGroundingTransformer(ast.NodeTransformer):
         self._base_predicates = set()
         self._ground_atoms = set()
         self._derivable_names: set | None = None  # set once forward-chaining runs
+        self._ad_rule_counter = 0  # numbers the ground instances of AD rules
 
     def _is_variable(self, name):
         return isinstance(name, str) and name[0].isupper()
@@ -104,6 +126,48 @@ class PLPGroundingTransformer(ast.NodeTransformer):
             return pred, [v]
         return pred, []
 
+    def _split_head(self, node):
+        """Split a rule head `pred[args..., weight, False]` into (pred, args, weight, negated).
+
+        Annotations come last: a trailing `False` marks an inhibitory head and a trailing
+        number before it is the clause weight, so `h[a, 0.3]` is `h(a)` with weight 0.3
+        and `d[X, 0.5, False]` is `\\+d(X)` with weight 0.5. Everything before them is
+        an argument. Only for rule and AD heads: in a fact `p[1]: 0.3` the 1 is an argument.
+        """
+        if not isinstance(node, ast.Subscript) or not isinstance(node.value, ast.Name):
+            return None, [], None, False
+        elts = list(node.slice.elts) if isinstance(node.slice, ast.Tuple) else [node.slice]
+        negated = False
+        if elts and isinstance(elts[-1], ast.Constant) and elts[-1].value is False:
+            negated = True
+            elts = elts[:-1]
+        weight = None
+        if elts and not isinstance(elts[-1], ast.Name):
+            w = _eval_numeric(elts[-1])
+            if w is not None:
+                weight = w
+                elts = elts[:-1]
+        args = []
+        for e in elts:
+            if isinstance(e, ast.Name):
+                args.append(e.id)
+            elif isinstance(e, ast.Constant):
+                args.append(e.value)
+            else:
+                v = _eval_numeric(e)
+                args.append(v if v is not None else e)
+        return node.value.id, args, weight, negated
+
+    @staticmethod
+    def _annotated_head(name, weight, negated):
+        """A ground head with its annotations: `name`, `name[w]`, `name[False]`, `name[w, False]`."""
+        tags = ([ast.Constant(weight)] if weight is not None else []) + (
+            [ast.Constant(False)] if negated else [])
+        if not tags:
+            return ast.Name(id=name, ctx=ast.Store())
+        slc = tags[0] if len(tags) == 1 else ast.Tuple(elts=tags, ctx=ast.Load())
+        return ast.Subscript(value=ast.Name(id=name, ctx=ast.Load()), slice=slc, ctx=ast.Store())
+
     def _is_first_order(self, args):
         return any(self._is_variable(a) for a in args)
 
@@ -117,27 +181,139 @@ class PLPGroundingTransformer(ast.NodeTransformer):
                 self.predicate_domains[pred].setdefault(i, set()).add(arg)
                 self.constants.add(arg)
 
+    def _atoms_by_polarity(self, node, negated=False, out=None):
+        """Collect `(subscript, negated)` for every predicate atom in a rule body.
+
+        `negated` is True when the atom sits under an odd number of `~`. The `-`
+        introduced by the `:-` syntax is not a negation and is walked through.
+        """
+        if out is None:
+            out = []
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.Invert, ast.Not)):
+            self._atoms_by_polarity(node.operand, not negated, out)
+        elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            out.append((node, negated))
+        else:
+            for child in ast.iter_child_nodes(node):
+                self._atoms_by_polarity(child, negated, out)
+        return out
+
+    @staticmethod
+    def _merge_domains(positive, negative):
+        """Variable domains come from positive literals only. A variable that occurs only
+        in negated literals is either a head variable (ranging over all constants) or
+        local to its negation, where `_expand_local_negations` quantifies it."""
+        return positive
+
+    def _positive_vars(self, node):
+        """Variables bound by the atoms of `node` that are under no negation at all.
+        (An atom under `~~` is positive in polarity, but it binds nothing: Prolog runs
+        it inside the negation.)"""
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.Invert, ast.Not)):
+            return set()
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            _, args = self._parse_subscript(node)
+            return {a for a in args if self._is_variable(a)}
+        out = set()
+        for child in ast.iter_child_nodes(node):
+            out |= self._positive_vars(child)
+        return out
+
+    def _vars(self, node):
+        return {n.id for n in ast.walk(node) if isinstance(n, ast.Name) and self._is_variable(n.id)}
+
+    def _expand_local_negations(self, node, bound):
+        """Quantify the variables local to each negation inside it, as Prolog does.
+
+        In `p :- e[n1] & ~s[X]`, X is bound by nothing outside the negation, so the
+        literal means "no X has s(X)": it becomes `~(s[c1] | s[c2] | ...)` over the
+        groundings of s, not one rule per X (which would mean "some X lacks s(X)").
+        `bound` holds the variables bound outside: head variables and those of
+        positive literals. Nested negations quantify their own local variables.
+        """
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.Invert, ast.Not)):
+            inner = node.operand
+            local = (self._vars(inner) - bound) & self._positive_vars(inner)
+            inner = self._expand_local_negations(inner, bound | local)
+            if not local:
+                return ast.UnaryOp(op=node.op, operand=inner)
+            domains = self._get_variable_domains(inner)
+            domains = {v: domains.get(v, set()) for v in local}
+            disjuncts = [
+                self._substitute_node(inner, subst, partial=True)
+                for subst in self._enumerate_substitutions(domains)
+            ]
+            if not disjuncts:
+                return ast.Constant(True)   # nothing can match: the negation holds
+            either = disjuncts[0]
+            for d in disjuncts[1:]:
+                either = ast.BinOp(left=either, op=ast.BitOr(), right=d)
+            return ast.UnaryOp(op=node.op, operand=either)
+        if isinstance(node, (ast.BinOp, ast.BoolOp, ast.UnaryOp)):
+            for field, value in ast.iter_fields(node):
+                if isinstance(value, ast.AST):
+                    setattr(node, field, self._expand_local_negations(value, bound))
+                elif isinstance(value, list):
+                    setattr(node, field, [
+                        self._expand_local_negations(v, bound) if isinstance(v, ast.AST) else v
+                        for v in value
+                    ])
+        return node
+
     def _get_variable_domains(self, body_node):
+        """Possible values of the variables bound by a body, following its structure:
+        a conjunction intersects the values its conjuncts allow, a disjunction takes the
+        union over the disjuncts that bind the variable (`h[X] :- a[X] | b[X]` ranges X
+        over both a's and b's values), and atoms under negation bind nothing."""
+        node = body_node
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            return self._get_variable_domains(node.operand)   # the `:-` artifact
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.Invert, ast.Not)):
+            return {}
+        if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name):
+            pred, args = self._parse_subscript(node)
+            domains: dict = {}
+            for i, arg in enumerate(args):
+                if self._is_variable(arg):
+                    values = set(self.predicate_domains.get(pred, {}).get(i, set()))
+                    domains[arg] = domains[arg] & values if arg in domains else values
+            return domains
+        is_or = ((isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr))
+                 or (isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or)))
+        if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.BitAnd, ast.BitOr)):
+            parts = [node.left, node.right]
+        elif isinstance(node, ast.BoolOp):
+            parts = node.values
+        else:
+            parts = list(ast.iter_child_nodes(node)) if not isinstance(node, ast.Compare) else []
+        part_domains = [self._get_variable_domains(part) for part in parts]
         domains = {}
-        for child in ast.walk(body_node):
-            if isinstance(child, ast.Subscript) and isinstance(child.value, ast.Name):
-                pred, args = self._parse_subscript(child)
-                if pred is None:
-                    continue
-                for i, arg in enumerate(args):
-                    if self._is_variable(arg):
-                        pred_domain = self.predicate_domains.get(pred, {}).get(i, set())
-                        if arg in domains:
-                            domains[arg] = domains[arg] & pred_domain
-                        else:
-                            domains[arg] = set(pred_domain)
+        for var in set().union(*part_domains) if part_domains else set():
+            present = [d[var] for d in part_domains if var in d]
+            if not is_or:
+                domains[var] = set.intersection(*map(set, present))
+            elif len(present) == len(part_domains):
+                domains[var] = set.union(*map(set, present))
+            else:
+                # a disjunct that does not bind var holds for any value of it
+                domains[var] = set(self.constants)
         return domains
 
     def _ground_name(self, pred, args):
         return f"{pred}__{'__'.join(str(a) for a in args)}"
 
-    def _substitute_node(self, node, substitution):
-        return _PLPSubstituter(substitution, self).visit(copy.deepcopy(node))
+    def _substitute_node(self, node, substitution, partial=False):
+        """Substitute and ground `node`. With `partial`, variables may stay unbound."""
+        result = _PLPSubstituter(substitution, self).visit(copy.deepcopy(node))
+        if partial:
+            return result
+        for child in ast.walk(result):
+            if _is_term_comparison(child):
+                raise ValueError(
+                    f"Comparison `{ast.unparse(child)}` has a variable that no positive atom "
+                    f"in the rule body binds"
+                )
+        return result
 
     def _enumerate_substitutions(self, var_domains):
         vars_list = sorted(var_domains.keys())
@@ -236,6 +412,13 @@ class PLPGroundingTransformer(ast.NodeTransformer):
 
         return node, []
 
+    def _check_inequalities_bound(self, inequalities, var_domains):
+        """Every variable of an extracted inequality must be bound by the rule."""
+        for side in (x for pair in inequalities for x in pair):
+            if self._is_variable(side) and side not in var_domains:
+                raise ValueError(
+                    f"Inequality on `{side}`, which no positive atom in the rule binds")
+
     def _satisfies_inequalities(self, substitution, inequalities):
         """Return True iff all inequality constraints pass for this substitution."""
         for lhs, rhs in inequalities:
@@ -256,13 +439,13 @@ class PLPGroundingTransformer(ast.NodeTransformer):
         in derivable that match the pattern (constants must equal, variables are free).
         Returns a dict mapping variable name → set of possible ground values.
         """
-        domains: dict[str, set] = {}
-        for child in ast.walk(body_node):
-            if not isinstance(child, ast.Subscript) or not isinstance(child.value, ast.Name):
-                continue
+        positive: dict[str, set] = {}
+        negative: dict[str, set] = {}
+        for child, negated in self._atoms_by_polarity(body_node):
             pred, args = self._parse_subscript(child)
             if pred is None or not args:
                 continue
+            domains = negative if negated else positive
             for (dpred, dargs) in derivable:
                 if dpred != pred or len(dargs) != len(args):
                     continue
@@ -276,36 +459,141 @@ class PLPGroundingTransformer(ast.NodeTransformer):
                     for parg, darg in zip(args, dargs):
                         if self._is_variable(parg):
                             domains.setdefault(str(parg), set()).add(str(darg))
-        return domains
+        return self._merge_domains(positive, negative)
 
     def _body_is_derivable(self, node, derivable_names: set) -> bool:
-        """True iff every ground predicate atom referenced in node is in derivable_names."""
+        """True iff the ground body can possibly hold, given the derivable atoms.
+
+        A positive atom can hold only if it is derivable. A negated literal never rules
+        a body out: if its atom is not derivable, the literal is certainly true. A
+        disjunction can hold if either side can.
+        """
         known_preds = set(self.predicate_domains.keys())
-        for child in ast.walk(node):
-            if not isinstance(child, ast.Name) or not isinstance(child.ctx, ast.Load):
-                continue
-            name = child.id
-            for pred in known_preds:
-                if name == pred or name.startswith(pred + '__'):
-                    if name not in derivable_names:
-                        return False
-                    break
-        return True
+
+        def is_atom(name):
+            return any(name == pred or name.startswith(pred + '__') for pred in known_preds)
+
+        def may_hold(n):
+            if isinstance(n, ast.UnaryOp) and isinstance(n.op, (ast.Invert, ast.Not)):
+                return True
+            if isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitAnd):
+                return may_hold(n.left) and may_hold(n.right)
+            if isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitOr):
+                return may_hold(n.left) or may_hold(n.right)
+            if isinstance(n, ast.BoolOp):
+                combine = all if isinstance(n.op, ast.And) else any
+                return combine(may_hold(v) for v in n.values)
+            if isinstance(n, ast.Constant) and isinstance(n.value, bool):
+                return n.value
+            if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load):
+                return not is_atom(n.id) or n.id in derivable_names
+            return all(may_hold(child) for child in ast.iter_child_nodes(n))
+
+        return may_hold(node)
 
     def _head_args_from_fo_stmt(self, stmt):
-        """Return (pred, head_args) for a first-order AnnAssign, stripping any trailing weight."""
-        if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Subscript):
+        """Return (pred, head_args) for a relational rule, or (None, None) for an inhibitory
+        one (`d[X, False] :- ...` never derives d)."""
+        if not self._is_first_order_stmt(stmt):
             return None, None
-        pred, args = self._parse_subscript(stmt.target)
-        if pred is None or not self._is_first_order(args):
+        pred, args, _, negated = self._split_head(stmt.target)
+        if negated:
             return None, None
-        head_args = args
-        if args and isinstance(stmt.target.slice, ast.Tuple):
-            last_elt = stmt.target.slice.elts[-1]
-            w = _eval_numeric(last_elt) if not isinstance(last_elt, ast.Name) else None
-            if w is not None:
-                head_args = args[:-1]
-        return pred, head_args
+        return pred, args
+
+    def _derivation_rules(self, stmt):
+        """The `(pred, head_args, body)` rules a statement derives atoms by: one for a
+        relational rule (none for an inhibitory one), one per relational head of an AD rule."""
+        ad_rule = self._ad_rule_parts(stmt)
+        if ad_rule is not None:
+            heads, body = ad_rule
+            return [(pred, args, body) for pred, args, _ in heads if args]
+        pred, head_args = self._head_args_from_fo_stmt(stmt)
+        if pred is None or head_args is None:
+            return []
+        return [(pred, head_args, stmt.annotation)]
+
+    @staticmethod
+    def _flatten_or(node):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return PLPGroundingTransformer._flatten_or(node.left) + PLPGroundingTransformer._flatten_or(node.right)
+        return [node]
+
+    def _ad_rule_parts(self, stmt):
+        """`h1[..., w1] | h2[..., w2] <= body` → `([(pred, args, weight), ...], body)`, else None.
+
+        An annotated disjunction with a body, ProbLog's `w1::h1; w2::h2 :- body`. (`:-`
+        cannot follow a `|` expression in Python syntax, so the body is written after `<=`.)
+        """
+        if not isinstance(stmt, ast.Expr):
+            return None
+        v = stmt.value
+        if not (isinstance(v, ast.Compare) and len(v.ops) == 1 and isinstance(v.ops[0], ast.LtE)):
+            return None
+        if not self._is_disjunction_of_heads(v.left) and not isinstance(v.left, ast.Subscript):
+            return None
+        heads = []
+        for h in self._flatten_or(v.left):
+            pred, args, weight, negated = self._split_head(h)
+            if negated:
+                raise ValueError(f"Inhibitory head in an annotated disjunction: {ast.unparse(h)}")
+            if weight is None:
+                raise ValueError(f"Head of an annotated disjunction needs a probability: {ast.unparse(h)}")
+            heads.append((pred, args, weight))
+        return heads, v.comparators[0]
+
+    def _ground_ad_rule(self, heads, body_raw):
+        """Ground `w1::h1; w2::h2 :- body`: each ground instance of the clause (over all
+        its variables, as in ProbLog) is an independent choice among its heads, written as
+        a fresh AD over choice atoms plus one rule per head:
+
+            h1__adr<n>[w1] | h2__adr<n>[w2]
+            h1 :- body & h1__adr<n>
+            h2 :- body & h2__adr<n>
+        """
+        body, inequalities = self._extract_inequalities(body_raw)
+        head_vars = {a for _, args, _ in heads for a in args if self._is_variable(a)}
+        body = self._expand_local_negations(body, head_vars | self._positive_vars(body))
+        var_domains = self._get_variable_domains(body)
+        for v in head_vars:
+            if v not in var_domains:
+                var_domains[v] = set(self.constants)
+        self._check_inequalities_bound(inequalities, var_domains)
+
+        out = []
+        for substitution in self._enumerate_substitutions(var_domains):
+            if not self._satisfies_inequalities(substitution, inequalities):
+                continue
+            ground_heads = []
+            for pred, args, weight in heads:
+                gargs = [substitution.get(a, a) for a in args]
+                ground_heads.append((pred, gargs, self._ground_name(pred, gargs) if args else pred, weight))
+            relational = [g for pred, gargs, g, _ in ground_heads if gargs]
+            if (self._derivable_names is not None and relational
+                    and not any(g in self._derivable_names for g in relational)):
+                continue  # the body cannot hold
+            for pred, gargs, _, _ in ground_heads:
+                for i, arg in enumerate(gargs):
+                    self.predicate_domains.setdefault(pred, {}).setdefault(i, set()).add(arg)
+            ground_body = self._substitute_node(body, substitution)
+            n = self._ad_rule_counter
+            self._ad_rule_counter += 1
+            choices = [f"{g}__adr{n}" for _, _, g, _ in ground_heads]
+            ad = None
+            for choice, (_, _, _, weight) in zip(choices, ground_heads):
+                atom = ast.Subscript(value=ast.Name(id=choice, ctx=ast.Load()),
+                                     slice=ast.Constant(weight), ctx=ast.Load())
+                ad = atom if ad is None else ast.BinOp(left=ad, op=ast.BitOr(), right=atom)
+            out.append(ast.Expr(value=ad))
+            for choice, (_, _, g, _) in zip(choices, ground_heads):
+                out.append(ast.AnnAssign(
+                    target=ast.Name(id=g, ctx=ast.Store()),
+                    annotation=ast.BinOp(left=copy.deepcopy(ground_body), op=ast.BitAnd(),
+                                         right=ast.Name(id=choice, ctx=ast.Load())),
+                    value=None,
+                    simple=1,
+                ))
+        return out
 
     def _compute_derivable(self, fo_stmts: list) -> set:
         """Forward-chain from explicitly declared facts to find all derivable ground atoms.
@@ -319,14 +607,11 @@ class PLPGroundingTransformer(ast.NodeTransformer):
             self._ground_name(p, list(a)) for p, a in derivable
         }
 
+        rules = [rule for stmt in fo_stmts for rule in self._derivation_rules(stmt)]
         changed = True
         while changed:
             changed = False
-            for stmt in fo_stmts:
-                pred, head_args = self._head_args_from_fo_stmt(stmt)
-                if pred is None or head_args is None:
-                    continue
-                body_raw = stmt.annotation
+            for pred, head_args, body_raw in rules:
                 body, inequalities = self._extract_inequalities(body_raw)
 
                 # Variable domains restricted to currently derivable atoms
@@ -344,7 +629,7 @@ class PLPGroundingTransformer(ast.NodeTransformer):
                     atom = (pred, ground_head_args)
                     if atom in derivable:
                         continue
-                    ground_body = self._substitute_node(body, subst)
+                    ground_body = self._substitute_node(body, subst, partial=True)
                     if self._body_is_derivable(ground_body, derivable_names):
                         derivable.add(atom)
                         gname = self._ground_name(pred, list(ground_head_args))
@@ -363,51 +648,65 @@ class PLPGroundingTransformer(ast.NodeTransformer):
         return False
 
     def _has_subscript_body_plain_head(self, stmt):
-        """True if stmt is a plain-Name-head rule whose body contains subscript atoms."""
-        if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Name):
+        """True if stmt is a rule with an argument-free head (`a`, `a[0.4]`) whose body
+        contains subscript atoms; grounding it needs the predicate domains."""
+        return self._is_propositional_rule(stmt) and self._body_has_subscripts(stmt.annotation)
+
+    def _is_propositional_rule(self, stmt):
+        """A rule whose head has no arguments, `a :- ...` or annotated `a[0.4] :- ...`,
+        and whose body has atoms to ground or comparisons to evaluate."""
+        if not isinstance(stmt, ast.AnnAssign) or _eval_weight(stmt.annotation) is not None:
             return False
-        return self._body_has_subscripts(stmt.annotation)
+        target = stmt.target
+        if isinstance(target, ast.Subscript):
+            pred, args, _, _ = self._split_head(target)
+            if pred is None or args:
+                return False
+        elif not isinstance(target, ast.Name):
+            return False
+        return self._body_has_subscripts(stmt.annotation) or any(
+            _is_term_comparison(n) for n in ast.walk(stmt.annotation))
+
+    def _ground_propositional_rule(self, node):
+        """Ground the body of a rule whose head has no arguments: rewrite body atoms to
+        ground names, one rule per substitution of the body's variables (an existential
+        body becomes a disjunction of rules). The head, with any annotation, is kept."""
+        target = node.target
+        body, inequalities = self._extract_inequalities(node.annotation)
+        body = self._expand_local_negations(body, self._positive_vars(body))
+        var_domains = self._get_variable_domains(body)
+        self._check_inequalities_bound(inequalities, var_domains)
+        if not var_domains:
+            if not self._satisfies_inequalities({}, inequalities):
+                return []
+            node.annotation = self._substitute_node(body, {})
+            return node
+        rules = []
+        for substitution in self._enumerate_substitutions(var_domains):
+            if not self._satisfies_inequalities(substitution, inequalities):
+                continue
+            rules.append(ast.AnnAssign(
+                target=copy.deepcopy(target),
+                annotation=self._substitute_node(body, substitution),
+                value=None,
+                simple=1,
+            ))
+        return rules
 
     def visit_AnnAssign(self, node):
         target = node.target
 
+        if self._is_propositional_rule(node):
+            return self._ground_propositional_rule(node)
         if not isinstance(target, ast.Subscript):
-            # Plain-Name head: rewrite body subscripts when they reference known predicates.
-            # This handles `someHead :- pred[c1]` (ground body atom) and
-            # `someHead :- pred[_]` (wildcard, already renamed to ANON* before this runs).
-            if isinstance(target, ast.Name) and self._body_has_subscripts(node.annotation):
-                body = node.annotation
-                var_domains = self._get_variable_domains(body)
-                if not var_domains:
-                    # All-ground body — rewrite subscripts with an empty substitution.
-                    node.annotation = self._substitute_node(body, {})
-                    return node
-                # Body has variables (including renamed wildcards) — one rule per substitution.
-                rules = []
-                for substitution in self._enumerate_substitutions(var_domains):
-                    ground_body = self._substitute_node(body, substitution)
-                    rules.append(ast.AnnAssign(
-                        target=copy.deepcopy(target),
-                        annotation=ground_body,
-                        value=None,
-                        simple=1,
-                    ))
-                return rules
             return node
 
-        # pass through weighted/inhibitory heads: b[0.4] :- c, b[False] :- c, b[0.2, False] :- c
-        # Also pass through fraction weights: b[1/3] :- c
-        if isinstance(target.slice, ast.Constant):
-            return node
-        if isinstance(target.slice, ast.Tuple) and all(isinstance(e, ast.Constant) for e in target.slice.elts):
-            return node
-        if _eval_numeric(target.slice) is not None:
-            return node
-
-        pred, args = self._parse_subscript(target)
-
+        # a fact: every subscript element is an argument (`p[n1]: 0.3`, `p[1]: 1.0`)
         ann_weight = _eval_weight(node.annotation)
         if ann_weight is not None:
+            pred, args = self._parse_subscript(target)
+            if not args:
+                return node
             if not self._is_first_order(args):
                 self._register_ground_fact(pred, args)
                 ground = self._ground_name(pred, args)
@@ -419,80 +718,51 @@ class PLPGroundingTransformer(ast.NodeTransformer):
                 )
             raise ValueError(f"Cannot have variables in weight declaration: {pred}[{args}]")
 
-        if self._is_first_order(args):
-            body_raw = node.annotation
-            body, inequalities = self._extract_inequalities(body_raw)
-            weight = None
-            head_args = args
-            if args and isinstance(target.slice, ast.Tuple):
-                last_elt = target.slice.elts[-1]
-                w = _eval_numeric(last_elt) if not isinstance(last_elt, ast.Name) else None
-                if w is not None:
-                    weight = w
-                    head_args = args[:-1]
+        pred, head_args, weight, negated = self._split_head(target)
+        if not head_args:
+            # propositional weighted / inhibitory head: b[0.4] :- c, b[False] :- c
+            return node
 
-            all_vars = set()
-            for a in head_args:
-                if self._is_variable(a):
-                    all_vars.add(a)
-            var_domains = self._get_variable_domains(body)
-            for v in all_vars:
-                if v not in var_domains:
-                    var_domains[v] = set(self.constants)
+        # a rule over a relational head, ground (`h[a, 0.3] :- b`) or first order
+        body, inequalities = self._extract_inequalities(node.annotation)
+        head_vars = {a for a in head_args if self._is_variable(a)}
+        body = self._expand_local_negations(body, head_vars | self._positive_vars(body))
+        var_domains = self._get_variable_domains(body)
+        for v in head_args:
+            if self._is_variable(v) and v not in var_domains:
+                var_domains[v] = set(self.constants)
+        self._check_inequalities_bound(inequalities, var_domains)
 
-            ground_rules = []
-            for substitution in self._enumerate_substitutions(var_domains):
-                if not self._satisfies_inequalities(substitution, inequalities):
-                    continue
-                ground_head_args = [substitution.get(a, a) for a in head_args]
-                # Relevance filter: skip atoms not reachable by forward-chaining
-                if self._derivable_names is not None:
-                    gname = self._ground_name(pred, ground_head_args)
-                    if gname not in self._derivable_names:
-                        continue
+        ground_rules = []
+        for substitution in self._enumerate_substitutions(var_domains):
+            if not self._satisfies_inequalities(substitution, inequalities):
+                continue
+            ground_head_args = [substitution.get(a, a) for a in head_args]
+            gname = self._ground_name(pred, ground_head_args)
+            # Relevance filter: skip atoms not reachable by forward-chaining
+            if self._derivable_names is not None and gname not in self._derivable_names:
+                continue
+            if not negated:
                 for i, arg in enumerate(ground_head_args):
                     self.predicate_domains.setdefault(pred, {}).setdefault(i, set()).add(arg)
-                ground_head = self._ground_name(pred, ground_head_args)
-
-                if weight is not None:
-                    head_node = ast.Subscript(
-                        value=ast.Name(id=ground_head, ctx=ast.Load()),
-                        slice=ast.Constant(weight),
-                        ctx=ast.Store(),
-                    )
-                else:
-                    head_node = ast.Name(id=ground_head, ctx=ast.Store())
-
-                ground_body = self._substitute_node(body, substitution)
-
-                ground_rules.append(ast.AnnAssign(
-                    target=head_node,
-                    annotation=ground_body,
-                    value=None,
-                    simple=1,
-                ))
-            return ground_rules
-
-        ground = self._ground_name(pred, args)
-        ground_body = self._substitute_node(node.annotation, {})
-        return ast.AnnAssign(
-            target=ast.Name(id=ground, ctx=ast.Store()),
-            annotation=ground_body,
-            value=None,
-            simple=1,
-        )
+            ground_rules.append(ast.AnnAssign(
+                target=self._annotated_head(gname, weight, negated),
+                annotation=self._substitute_node(body, substitution),
+                value=None,
+                simple=1,
+            ))
+        return ground_rules
 
     def _is_first_order_stmt(self, stmt):
+        """A rule (not a fact) whose head has arguments, ground or not. All of these are
+        grounded together, so ground heads also register their constants and take part
+        in forward chaining."""
         if not isinstance(stmt, ast.AnnAssign) or not isinstance(stmt.target, ast.Subscript):
             return False
-        if isinstance(stmt.target.slice, ast.Constant):
+        if _eval_weight(stmt.annotation) is not None:
             return False
-        if isinstance(stmt.target.slice, ast.Tuple) and all(isinstance(e, ast.Constant) for e in stmt.target.slice.elts):
-            return False
-        if _eval_numeric(stmt.target.slice) is not None:
-            return False
-        pred, args = self._parse_subscript(stmt.target)
-        return pred is not None and self._is_first_order(args)
+        pred, args, _, _ = self._split_head(stmt.target)
+        return pred is not None and bool(args)
 
     def _visit_stmt(self, stmt):
         result = self.visit(stmt)
@@ -514,7 +784,7 @@ class PLPGroundingTransformer(ast.NodeTransformer):
         deferred_q  = []   # query/evidence calls with wildcard subscripts (need all domains known)
 
         for stmt in node.body:
-            if self._is_first_order_stmt(stmt):
+            if self._is_first_order_stmt(stmt) or self._ad_rule_parts(stmt) is not None:
                 deferred_fo.append(stmt)
             elif self._has_subscript_body_plain_head(stmt):
                 deferred_wc.append(stmt)
@@ -522,6 +792,17 @@ class PLPGroundingTransformer(ast.NodeTransformer):
                 deferred_q.append(stmt)
             else:
                 new_body.extend(self._visit_stmt(stmt))
+
+        # Heads of first-order rules are predicates even when none of their atoms turns out
+        # to be derivable; registering them lets body atoms like `~hit[x]` be grounded to
+        # `hit__x` (an undefined, hence false, atom) instead of being left unresolved.
+        for stmt in deferred_fo:
+            ad_rule = self._ad_rule_parts(stmt)
+            preds = ([pred for pred, args, _ in ad_rule[0] if args] if ad_rule is not None
+                     else [self._split_head(stmt.target)[0]])
+            for pred in preds:
+                if pred is not None:
+                    self.predicate_domains.setdefault(pred, {})
 
         # Relevance grounding: forward-chain from base facts to find only derivable atoms.
         # This also populates predicate_domains for derived predicates.
@@ -557,8 +838,46 @@ class PLPGroundingTransformer(ast.NodeTransformer):
         pred, args = self._parse_subscript(inner)
         return pred is not None and self._is_first_order(args)
 
+    def _ground_annotated_disjunction(self, node):
+        """`p[n1, 0.3] | p[n2, 0.4]` → `p__n1[0.3] | p__n2[0.4]`, registering the atoms
+        like facts. Plain-name heads (`a[0.3] | b[0.7]`) are left as they are."""
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            node.left = self._ground_annotated_disjunction(node.left)
+            node.right = self._ground_annotated_disjunction(node.right)
+            return node
+        pred, args, weight, negated = self._split_head(node)
+        if not args:
+            return node
+        if negated:
+            raise ValueError(f"Inhibitory head in an annotated disjunction: {ast.unparse(node)}")
+        if self._is_first_order(args):
+            raise ValueError(
+                f"First-order annotated disjunction without a body: {ast.unparse(node)}. "
+                f"Bind its variables with a body, `... <= body`")
+        self._register_ground_fact(pred, args)
+        name = self._ground_name(pred, args)
+        if weight is None:
+            return ast.Name(id=name, ctx=ast.Load())
+        return ast.Subscript(value=ast.Name(id=name, ctx=ast.Load()),
+                             slice=ast.Constant(weight), ctx=ast.Load())
+
+    @staticmethod
+    def _is_disjunction_of_heads(node):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+            return (PLPGroundingTransformer._is_disjunction_of_heads(node.left)
+                    and PLPGroundingTransformer._is_disjunction_of_heads(node.right))
+        return isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name)
+
     def visit_Expr(self, node):
         val = node.value
+
+        ad_rule = self._ad_rule_parts(node)
+        if ad_rule is not None:
+            return self._ground_ad_rule(*ad_rule)
+
+        if isinstance(val, ast.BinOp) and isinstance(val.op, ast.BitOr) and self._is_disjunction_of_heads(val):
+            node.value = self._ground_annotated_disjunction(val)
+            return node
 
         if isinstance(val, ast.Subscript) and isinstance(val.value, ast.Name):
             pred, args = self._parse_subscript(val)
@@ -625,11 +944,43 @@ class _WildcardRenamer(ast.NodeTransformer):
         return node
 
 
+def _is_term_comparison(node):
+    """`X != Y` or `X == a`: a single equality test between variables or constants."""
+    return (isinstance(node, ast.Compare) and len(node.ops) == 1
+            and isinstance(node.ops[0], (ast.Eq, ast.NotEq))
+            and all(isinstance(n, (ast.Name, ast.Constant)) for n in (node.left, node.comparators[0])))
+
+
 class _PLPSubstituter(ast.NodeTransformer):
 
     def __init__(self, substitution, grounding):
         self.substitution = substitution
         self.grounding = grounding
+
+    def _term_value(self, node):
+        """The ground value of a comparison operand, or None while it is an unbound variable."""
+        if isinstance(node, ast.Constant):
+            return str(node.value)
+        if self.grounding._is_variable(node.id):
+            value = self.substitution.get(node.id)
+            return None if value is None else str(value)
+        return node.id
+
+    def visit_Compare(self, node):
+        """Fold `X != Y` / `X == Y` to a constant once both sides are ground, wherever it
+        occurs in the body (under `~`, inside `|`, ...)."""
+        self.generic_visit(node)
+        if not _is_term_comparison(node):
+            return node
+        left, right = self._term_value(node.left), self._term_value(node.comparators[0])
+        if left is None or right is None:
+            # substitute the bound side; the other is bound later (e.g. by the head)
+            if left is not None:
+                node.left = ast.Name(id=left, ctx=ast.Load())
+            if right is not None:
+                node.comparators = [ast.Name(id=right, ctx=ast.Load())]
+            return node
+        return ast.Constant((left == right) == isinstance(node.ops[0], ast.Eq))
 
     def visit_Subscript(self, node):
         self.generic_visit(node)
@@ -648,8 +999,14 @@ class _PLPSubstituter(ast.NodeTransformer):
             else:
                 ground_args.append(arg)
 
-        # Don't rewrite if any variable is still unresolved
+        # Some variable still unresolved: substitute the bound ones, keep the atom
         if any(self.grounding._is_variable(a) for a in ground_args):
+            elts = [
+                ast.Name(id=a, ctx=ast.Load()) if isinstance(a, str)
+                else a if isinstance(a, ast.AST) else ast.Constant(a)
+                for a in ground_args
+            ]
+            node.slice = elts[0] if len(elts) == 1 else ast.Tuple(elts=elts, ctx=ast.Load())
             return node
 
         # Only rewrite known predicates — avoids clobbering unrelated subscript expressions
@@ -668,8 +1025,9 @@ class PLPSemantics(ast.NodeVisitor):
       - evidence: sampler assignments with IfExp like `a = ... if False else True`
     """
 
-    def __init__(self, mapper):
+    def __init__(self, mapper, keep: set[str] | None = None):
         self.mapper = mapper
+        self.keep = keep  # derived atoms whose rules are encoded (None: all)
         self._formulas = []
         self._conditionals = []
         self._categoricals = []
@@ -731,6 +1089,8 @@ class PLPSemantics(ast.NodeVisitor):
         # rule assignment: b = <bool_expr> → biconditional b <-> rhs
         # ast.Constant excluded: fixpoint init `head = False` must not create head ↔ False
         if isinstance(val, (ast.BoolOp, ast.UnaryOp, ast.Name)):
+            if self.keep is not None and name not in self.keep:
+                return
             lhs = extract_cond(self.mapper, test=ast.Name(id=name, ctx=ast.Load()), relax=True)
             rhs = extract_cond(self.mapper, test=val, relax=True)
             self._formulas.append(self.mapper.Biconditional(lhs, rhs))
@@ -773,20 +1133,6 @@ class PLPSemantics(ast.NodeVisitor):
             formula = extract_cond(self.mapper, test=node.test, relax=True)
             self._conditionals.append(formula)
 
-    def visit_While(self, node):
-        for stmt in node.body:
-            if not isinstance(stmt, ast.Assign) or len(stmt.targets) != 1:
-                continue
-            target = stmt.targets[0]
-            if not isinstance(target, ast.Name) or not target.id.endswith('__new'):
-                continue
-            base_name = target.id.removesuffix('__new')
-            val = stmt.value
-            if isinstance(val, (ast.BoolOp, ast.UnaryOp, ast.Name, ast.Constant)):
-                lhs = extract_cond(self.mapper, test=ast.Name(id=base_name, ctx=ast.Load()), relax=True)
-                rhs = extract_cond(self.mapper, test=val, relax=True)
-                self._formulas.append(self.mapper.Biconditional(lhs, rhs))
-
     def visit_FunctionDef(self, node):
         self.generic_visit(node)
 
@@ -822,6 +1168,10 @@ class PLPTransformer(ast.NodeTransformer):
         self.evidence = {}
         self._ad_variables = set()
         self._categorical_groups = []  # [["a", "b", "c"], ...] — AD groups
+        self._fact_occurrences = {}  # {"b": [0.3, 0.6]} — one weight per fact statement
+        self.unrolled_vars = set()  # iteration copies of recursive heads, p__it1, ...
+        self._ad_asserts = []        # the exactly-one assert of each AD group, by group index
+        self._ad_group_weights = []  # the weight of each choice of each AD group
 
     def _parse_head(self, node):
         """Returns (name, weight, inhibitory).
@@ -874,6 +1224,7 @@ class PLPTransformer(ast.NodeTransformer):
         return node
     
     def _add_rule(self, head_name, weight, body_expr):
+        self._check_weight(head_name, weight)
         if weight is not None:
             idx = self._weight_counter.get(head_name, 0)
             self._weight_counter[head_name] = idx + 1
@@ -893,6 +1244,7 @@ class PLPTransformer(ast.NodeTransformer):
         self.rules[head_name].append(body_expr)
 
     def _add_neg_rule(self, head_name, body_expr, weight=None):
+        self._check_weight(head_name, weight)
         if weight is not None:
             idx = self._weight_counter.get(head_name, 0)
             self._weight_counter[head_name] = idx + 1
@@ -946,7 +1298,7 @@ class PLPTransformer(ast.NodeTransformer):
             self.fact_weights[name] = weight
             self.variable_weights[name] = weight  # type: ignore
             self._ad_variables.add(name)
-            assert isinstance(weight, (int, float)) and 0.0 <= weight <= 1.0, f"Invalid weight {weight} for {name} in annotated disjunction"
+            self._check_weight(name, weight)
             prob_sum += weight
 
         _WEIGHT_TOL = 1e-9
@@ -964,7 +1316,9 @@ class PLPTransformer(ast.NodeTransformer):
             names.append(none_name)
             self._categorical_groups[-1].append(none_name)
 
-        return ast.Assert(
+        self._ad_group_weights.append(
+            [w for _, w in pairs] + ([self.fact_weights[names[-1]]] if len(names) > len(pairs) else []))
+        assertion = ast.Assert(
             test=ast.Compare(
                 left=ast.Call(
                     func=ast.Name(id='sum', ctx=ast.Load()),
@@ -978,6 +1332,8 @@ class PLPTransformer(ast.NodeTransformer):
                 comparators=[ast.Constant(1)],
             ),
         )
+        self._ad_asserts.append(assertion)
+        return assertion
     def _is_annotated_disjunction(self, node):
         """Check if a BinOp(BitOr) chain consists entirely of Subscript nodes (weighted heads)."""
         if isinstance(node, ast.Subscript):
@@ -985,6 +1341,75 @@ class PLPTransformer(ast.NodeTransformer):
         if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
             return self._is_annotated_disjunction(node.left) and self._is_annotated_disjunction(node.right)
         return False
+
+    @staticmethod
+    def _check_weight(name, weight):
+        if weight is None:
+            return
+        if isinstance(weight, bool) or not isinstance(weight, (int, float)) or not 0.0 <= weight <= 1.0:
+            raise ValueError(f"Probability of {name} must be a number in [0, 1], got {weight!r}")
+
+    def _add_fact(self, name, weight):
+        self._check_weight(name, weight)
+        self._fact_occurrences.setdefault(name, []).append(weight)
+        self.fact_weights[name] = weight
+        self.variable_weights[name] = weight  # type: ignore
+
+    def _split_shared_ad_atoms(self):
+        """Give an AD atom its own choice variable when it has other causes too.
+
+        An atom of an annotated disjunction that is also a rule head, a fact, or an atom
+        of another AD (``0.3::x; 0.7::y. x :- c.``) becomes a rule head over a fresh
+        choice ``x__ad<group>``, which takes its place in the AD, so its causes combine
+        by noisy-or rather than the AD's choice standing for the atom itself.
+        """
+        heads = set(self.rules) | set(self.neg_rules)
+        counts: dict[str, int] = {}
+        for group in self._categorical_groups:
+            for name in group:
+                counts[name] = counts.get(name, 0) + 1
+        shared = {
+            name for name in counts
+            if counts[name] > 1 or name in heads or name in self._fact_occurrences
+        }
+        for g, group in enumerate(self._categorical_groups):
+            for j, name in enumerate(group):
+                if name not in shared:
+                    continue
+                choice = f"{name}__ad{g}"
+                weight = self._ad_group_weights[g][j]
+                group[j] = choice
+                self.fact_weights[choice] = weight
+                self.variable_weights[choice] = weight
+                self._ad_variables.add(choice)
+                for elt in self._ad_asserts[g].test.left.args[0].elts:  # type: ignore
+                    if elt.id == name:
+                        elt.id = choice
+                self._add_rule(name, None, ast.Name(id=choice, ctx=ast.Load()))
+        for name in shared:
+            self.fact_weights.pop(name, None)
+            self.variable_weights.pop(name, None)
+            self._ad_variables.discard(name)
+
+    def _split_shared_facts(self):
+        """Give every fact statement its own independent choice, as in ProbLog.
+
+        An atom stated as a fact more than once (``0.3::a. 0.6::a.``), or stated as a
+        fact and also derived by rules, becomes a rule head with one fresh fact per
+        statement, ``a :- a__f0``, ``a :- a__f1``, so its causes combine by noisy-or
+        instead of the last statement overwriting the others.
+        """
+        heads = set(self.rules) | set(self.neg_rules)
+        for name, weights in self._fact_occurrences.items():
+            if name in self._ad_variables or (len(weights) < 2 and name not in heads):
+                continue
+            self.fact_weights.pop(name, None)
+            self.variable_weights.pop(name, None)
+            for k, weight in enumerate(weights):
+                fact = f"{name}__f{k}"
+                self.fact_weights[fact] = weight
+                self.variable_weights[fact] = weight
+                self._add_rule(name, None, ast.Name(id=fact, ctx=ast.Load()))
 
     def _process_stmt(self, stmt):
         """Process a single statement, collecting into self state."""
@@ -995,8 +1420,7 @@ class PLPTransformer(ast.NodeTransformer):
             ### weighted fact, no body (annotation is a numeric literal or fraction like 1/9)
             ann_weight = _eval_weight(stmt.annotation)
             if ann_weight is not None:
-                self.fact_weights[head_name] = ann_weight
-                self.variable_weights[head_name] = ann_weight
+                self._add_fact(head_name, ann_weight)
                 return None
 
             body = self._strip_usub(stmt.annotation)  # strip USub
@@ -1032,14 +1456,12 @@ class PLPTransformer(ast.NodeTransformer):
             # weighted fact: b[0.9]
             if isinstance(val, ast.Subscript):
                 name, weight, _ = self._parse_head(val)
-                self.fact_weights[name] = weight
-                self.variable_weights[name] = weight  # type: ignore
+                self._add_fact(name, weight)
                 return None
 
             # bare fact: b  (always true)
             if isinstance(val, ast.Name):
-                self.fact_weights[val.id] = 1.0
-                self.variable_weights[val.id] = 1.0
+                self._add_fact(val.id, 1.0)
                 return None
                 # )
 
@@ -1170,78 +1592,74 @@ class PLPTransformer(ast.NodeTransformer):
         inhibitors = [ast.UnaryOp(op=ast.Not(), operand=b) for b in neg_bodies]
         return ast.BoolOp(op=ast.And(), values=[pos_expr] + inhibitors) # type: ignore 
     
-    def _make_fixpoint_loop(self, scc):
-        """Emit a while-True loop that iterates SCC to fixpoint.
-        
-        Generates:
-            a = False; b = False
-            while True:
-                a_new = <body_a>
-                b_new = <body_b>
-                if a_new == a and b_new == b:
-                    break
-                a, b = a_new, b_new
+    def _make_unrolled_scc(self, scc, new_body):
+        """Emit a recursive component as its least fixpoint, unrolled into straight-line code.
+
+        The rules of a component ``scc`` with a positive cycle (e.g. ``p :- q``,
+        ``q :- p``, ``q :- c``) cannot be written as ``head = body`` alone: as formulas,
+        ``p <-> q, q <-> (p or c)`` also hold with p and q true when c is false, a
+        model in which p and q only support each other. ProbLog's semantics is the least
+        model, the limit of iterating the rules from all-false. Since the bodies are
+        monotone in the atoms of the component (negation within it is rejected by
+        stratification), every iteration that does not reach the fixpoint makes at
+        least one more atom true, so ``len(scc)`` iterations always reach it:
+
+            p__it1 = c            # q, p := False
+            q__it1 = c
+            p = q__it1            # iteration 2 = len(scc), written to the heads
+            q = p__it1 or c
+
+        Iteration 0 is substituted as ``False`` and every body simplified, so constants
+        do not become variables. Each ``x__itK`` becomes a deterministic variable.
         """
+        everything = _Everything()
+        # facts of weight 1 hold in every world of non-zero weight: fold them as True
+        certain = {
+            name: True for name, weight in self.fact_weights.items()
+            if weight == 1.0 and name not in self.evidence
+        }
+        values = {
+            head: _substitute_names(self._make_rule_value(head), certain) for head in scc
+        }
+        current: dict = {head: False for head in scc}   # head -> bool or variable name
         stmts = []
-        
-        # initialize all to False
-        for head in scc:
-            stmts.append(ast.Assign(
-                targets=[ast.Name(id=head, ctx=ast.Store())],
-                value=ast.Constant(False),
-            ))
-        
-        # build loop body
-        loop_body = []
-        new_names = {h: f"{h}__new" for h in scc}
-        
-        # assignments: a_new = <body>
-        for head in scc:
-            loop_body.append(ast.Assign(
-                targets=[ast.Name(id=new_names[head], ctx=ast.Store())],
-                value=self._make_rule_value(head),
-            ))
-        
-        # convergence check: if a_new == a and b_new == b: break
-        comparisons = []
-        for head in scc:
-            comparisons.append(ast.Compare(
-                left=ast.Name(id=new_names[head], ctx=ast.Load()),
-                ops=[ast.Eq()],
-                comparators=[ast.Name(id=head, ctx=ast.Load())],
-            ))
-        if len(comparisons) == 1:
-            test = comparisons[0]
-        else:
-            test = ast.BoolOp(op=ast.And(), values=comparisons)
-        
-        loop_body.append(ast.If(
-            test=test,
-            body=[ast.Break()],
-            orelse=[],
-        ))
-        
-        # update: a, b = a_new, b_new
-        loop_body.append(ast.Assign(
-            targets=[ast.Tuple(
-                elts=[ast.Name(id=h, ctx=ast.Store()) for h in scc],
-                ctx=ast.Store(),
-            )],
-            value=ast.Tuple(
-                elts=[ast.Name(id=new_names[h], ctx=ast.Load()) for h in scc],
-                ctx=ast.Load(),
-            ),
-        ))
-        
-        # while True: ...
-        stmts.append(ast.While(
-            test=ast.Constant(True),
-            body=loop_body,
-            orelse=[],
-        ))
-        
+        for k in range(1, len(scc) + 1):
+            last = k == len(scc)
+            updated = {}
+            for head in scc:
+                value = self._close_world(_substitute_names(values[head], current), everything)
+                if isinstance(value, bool) and not last:
+                    updated[head] = value
+                    continue
+                if isinstance(value, bool):
+                    value = self._constant_body(head, value, new_body)
+                target = head if last else f"{head}__it{k}"
+                if not last:
+                    self.unrolled_vars.add(target)
+                stmts.append(ast.Assign(targets=[ast.Name(id=target, ctx=ast.Store())], value=value))
+                updated[head] = target
+            if not last and all(isinstance(v, bool) for v in updated.values()) and updated == current:
+                # converged on constants: write them out and stop early
+                for head in scc:
+                    stmts.append(ast.Assign(
+                        targets=[ast.Name(id=head, ctx=ast.Store())],
+                        value=self._constant_body(head, updated[head], new_body),
+                    ))
+                return stmts
+            current = updated
         return stmts
-    
+
+    def _constant_body(self, head, value, new_body):
+        """A rule value that is constant, as a weight-1 or weight-0 variable."""
+        if value:
+            return self._certain_body(head, new_body)
+        name = f"{head}__false"
+        if name not in self.clause_weights:
+            self.clause_weights[name] = 0.0
+            self.variable_weights[name] = 0.0
+            new_body.append(make_sampler(name, 0.0))
+        return ast.Name(id=name, ctx=ast.Load())
+
     def _has_undefined(self, node, defined):
         """Check if a body expression references any undefined atom (closed-world → always false)."""
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
@@ -1250,6 +1668,72 @@ class PLPTransformer(ast.NodeTransformer):
             if self._has_undefined(child, defined):
                 return True
         return False
+
+    def _close_world(self, node, defined):
+        """Simplify a rule body under the closed-world assumption: an undefined atom is False.
+
+        Returns ``True`` or ``False`` when the body simplifies to a constant, and the
+        simplified expression otherwise. Polarity matters: ``not q`` with ``q`` undefined
+        is True, and an undefined disjunct is dropped rather than falsifying the body.
+        Expression forms other than and/or/not/atoms fall back to treating any undefined
+        atom as making the whole body false.
+        """
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            return node if node.id in defined else False
+        if isinstance(node, ast.Constant) and isinstance(node.value, bool):
+            return node.value
+        if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.Not):
+            operand = self._close_world(node.operand, defined)
+            if isinstance(operand, bool):
+                return not operand
+            return ast.UnaryOp(op=ast.Not(), operand=operand)
+        if isinstance(node, ast.BoolOp):
+            is_and = isinstance(node.op, ast.And)
+            values = []
+            for value in node.values:
+                v = self._close_world(value, defined)
+                if isinstance(v, bool):
+                    if v is not is_and:     # False in a conjunction, True in a disjunction
+                        return v
+                    continue                # the identity element: drop it
+                values.append(v)
+            if not values:
+                return is_and
+            if len(values) == 1:
+                return values[0]
+            return ast.BoolOp(op=node.op, values=values)
+        return False if self._has_undefined(node, defined) else node
+
+    def _certain_body(self, head, new_body):
+        """A body that is always true, as a weight-1 variable (constant rule values are not
+        turned into formulas by `PLPSemantics`)."""
+        name = f"{head}__true"
+        if name not in self.clause_weights:
+            self.clause_weights[name] = 1.0
+            self.variable_weights[name] = 1.0
+            new_body.append(make_sampler(name, 1.0))
+        return ast.Name(id=name, ctx=ast.Load())
+
+    def _close_world_rules(self, rules, new_body):
+        """Apply `_close_world` to every body in `rules` (head → bodies), in place.
+        Drops bodies that are false and heads left without bodies; returns True if anything changed."""
+        defined = set(self.fact_weights) | set(self.clause_weights) | set(self.rules)
+        changed = False
+        for head in list(rules):
+            bodies = []
+            for body in rules[head]:
+                v = self._close_world(body, defined)
+                if v is False:
+                    continue
+                bodies.append(self._certain_body(head, new_body) if v is True else v)
+            if [ast.dump(b) for b in bodies] != [ast.dump(b) for b in rules[head]]:
+                changed = True
+                rules[head] = bodies
+            if not rules[head]:
+                del rules[head]
+                if rules is self.rules:
+                    self.rule_order = [h for h in self.rule_order if h != head]
+        return changed
 
     def _make_simple_assignment(self, head):
         """Emit: head = body1 or body2 or ..."""
@@ -1270,6 +1754,8 @@ class PLPTransformer(ast.NodeTransformer):
                 else:
                     first_pass_stmts.append(result)
 
+        self._split_shared_ad_atoms()
+        self._split_shared_facts()
         new_body = []
 
         ## all fact samplers (including AD variables), with evidence baked in
@@ -1286,28 +1772,19 @@ class PLPTransformer(ast.NodeTransformer):
         ## first-pass results (AD mutual exclusion asserts, etc.)
         new_body.extend(first_pass_stmts)
 
-        ## closed-world: prune rule bodies with undefined atoms (fixed point),
-        ## then emit zero-weight samplers for pruned heads
+        ## closed-world: undefined atoms are false. Simplify rule bodies accordingly and
+        ## drop the bodies that become false (fixed point, since dropping every body of a
+        ## head makes that head undefined), then emit zero-weight samplers for dropped heads
         all_heads = set(self.rules) | set(self.neg_rules)
         changed = True
         while changed:
-            changed = False
-            defined = set(self.fact_weights) | set(self.clause_weights) | set(self.rules)
-            for head in list(self.rules):
-                pruned = [b for b in self.rules[head] if not self._has_undefined(b, defined)]
-                if len(pruned) != len(self.rules[head]):
-                    changed = True
-                    self.rules[head] = pruned
-                if not self.rules[head]:
-                    del self.rules[head]
-                    self.rule_order = [h for h in self.rule_order if h != head]
-            for head in list(self.neg_rules):
-                pruned = [b for b in self.neg_rules[head] if not self._has_undefined(b, defined)]
-                if len(pruned) != len(self.neg_rules[head]):
-                    changed = True
-                    self.neg_rules[head] = pruned
-                if not self.neg_rules[head]:
-                    del self.neg_rules[head]
+            changed = self._close_world_rules(self.rules, new_body)
+            changed = self._close_world_rules(self.neg_rules, new_body) or changed
+        # an atom with inhibitors but no rule that can make it true is false: its
+        # inhibitors are irrelevant
+        for head in list(self.neg_rules):
+            if head not in self.rules:
+                del self.neg_rules[head]
 
         surviving = set(self.fact_weights) | set(self.clause_weights) | set(self.rules)
         for name in sorted(all_heads - surviving):
@@ -1323,10 +1800,20 @@ class PLPTransformer(ast.NodeTransformer):
         ## write out rules 
         for scc in sccs:
             if self._has_cycle(scc, pos_deps):
-                new_body.extend(self._make_fixpoint_loop(scc))
+                new_body.extend(self._make_unrolled_scc(scc, new_body))
             else:
                 new_body.append(self._make_simple_assignment(scc[0]))
         
+        ## evidence on an atom nothing defines: observing it false is trivially true (drop
+        ## it), observing it true is impossible
+        defined = set(self.fact_weights) | set(self.clause_weights) | set(self.rules)
+        for name, truth in list(self.evidence.items()):
+            if name in defined:
+                continue
+            if truth:
+                raise ValueError(f"Evidence `{name}` is true, but no fact or rule can derive it")
+            del self.evidence[name]
+
         ## make evidence into assertions 
         for name, truth in self.evidence.items():
             if name not in self.fact_weights:
@@ -1358,8 +1845,42 @@ class PLPLanguage(ASTModelingLanguage):
     for additional features to be added in the future.
     
     """
-    def __init__(self, **solver_kwargs):
+    COMPILE_MODES = ("direct", "cnf")
+
+    def __init__(
+        self,
+        compile: str = "direct",
+        compile_options: dict | None = None,
+        prune: bool = False,
+        **solver_kwargs,
+    ):
+        """
+        Arguments:
+            prune: Whether to compile only the rules that the program's queries and
+                evidence depend on (as ProbLog grounds from its queries), instead of the
+                whole program (the default). Probabilistic facts are always kept, so
+                weights and gradients cover every fact. The circuit is then specific to
+                the queries: a query or evidence outside the compiled part rebuilds the
+                solver, and tensorized modules or `as_function` results built earlier
+                cover only the old part.
+            compile: How the program's formula is compiled into the solver's circuit.
+                "direct" (the default) applies the solver's operations to the formula
+                as built, so an SDD is minimized on the fly; "cnf" instead translates
+                the formula to CNF (Tseitin, via Z3) and compiles that with the SDD
+                package's CNF compiler, which conjoins clauses bottom-up by vtree.
+            compile_options: For "cnf", options of `SddMapper.load_dimacs`:
+                `vtree`, `var_order`, `search_period` and `post_minimize`.
+            **solver_kwargs: Passed to the `Solver`.
+        """
+        if compile not in self.COMPILE_MODES:
+            raise ValueError(f"compile must be one of {self.COMPILE_MODES}, not {compile!r}")
+        if compile_options and compile != "cnf":
+            raise ValueError("compile_options apply only to compile='cnf'")
         super().__init__(**solver_kwargs)     
+        self.compile = compile
+        self.compile_options = dict(compile_options or {})
+        self.prune = prune
+        self._compiled = None  # derived atoms encoded by the last `semantics` (None: all)
         self._variable_weights = {}
         self._deterministic_vars = set()
         self._categoricals = set() 
@@ -1416,6 +1937,7 @@ class PLPLanguage(ASTModelingLanguage):
         """
         ## validate general correctness and safety
         ProgramValidator().visit(tree)
+        self._compiled = None
 
         ## perform grounding (if first-order constructs used)
         grounder = PLPGroundingTransformer()
@@ -1428,7 +1950,7 @@ class PLPLanguage(ASTModelingLanguage):
 
         ## collect the variables 
         self._variable_weights = transformer.variable_weights
-        self._deterministic_vars = set(transformer.rules.keys())
+        self._deterministic_vars = set(transformer.rules.keys()) | transformer.unrolled_vars
         self._categoricals = [frozenset(g) for g in transformer._categorical_groups]
 
         ## collect evidence and query variables 
@@ -1449,7 +1971,36 @@ class PLPLanguage(ASTModelingLanguage):
 
         return tree
 
-    def semantics(self, program):
+    def covers(self, atoms: set[str]) -> bool:
+        return self._compiled is None or all(
+            a in self._compiled or a in self._variable_weights or a not in self.variables
+            for a in atoms
+        )
+
+    @staticmethod
+    def _relevant(program: str, roots: set[str]) -> set[str]:
+        """The atoms that `roots` depend on through rule definitions (`roots` included)."""
+        deps: dict[str, set[str]] = {}
+        for node in ast.walk(ast.parse(program)):
+            if (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+                and isinstance(node.value, (ast.BoolOp, ast.UnaryOp, ast.Name))
+            ):
+                deps.setdefault(node.targets[0].id, set()).update(
+                    n.id for n in ast.walk(node.value) if isinstance(n, ast.Name)
+                )
+        seen, stack = set(), list(roots)
+        while stack:
+            atom = stack.pop()
+            if atom in seen:
+                continue
+            seen.add(atom)
+            stack.extend(d for d in deps.get(atom, ()) if d not in seen)
+        return seen
+
+    def semantics(self, program, roots: set[str] | None = None):
         """Executes the transformed AST of the input program and returns the result. 
         
         Arguments: 
@@ -1461,10 +2012,38 @@ class PLPLanguage(ASTModelingLanguage):
             this will be a boolean value indicating whether the constraints are satisfied.
         
         """
-        ## collect solver variables 
-        vars = [str(v) for v in self.variables]
+        ## the derived atoms to encode: those the queries and evidence depend on
+        if roots is not None or not self.prune:
+            roots = None if not self.prune else set(roots) | self._roots()
+        else:
+            roots = self._roots() or None
+        keep = None if roots is None else self._relevant(program, roots)
+        if keep is not None and self._compiled is not None:
+            keep |= self._compiled
+        self._compiled = keep
+
+        ## collect solver variables (every probabilistic fact, so weights are complete)
+        vars = [
+            str(v) for v in self.variables
+            if keep is None or v in self._variable_weights or v in keep
+            or v in self._categorical_vars()
+        ]
         aux_vars = set([i for i in vars if i not in self._variable_weights])
         categoricals = set(itertools.chain(*self._categoricals))
+
+        if self.compile == "cnf":
+            ## build the formulas in Z3, then compile their CNF
+            from symprog.solvers.mapper import MapperRegistry
+            formulas = self._formulas(program, MapperRegistry.build_instance("z3", var_list=vars), vars, keep)
+            return Solver.from_cnf(
+                var_list=vars, # type: ignore
+                var_weights=self.variable_weights, # type: ignore
+                aux_vars=aux_vars, # type: ignore
+                categoricals=categoricals, # type: ignore
+                formulas=formulas, # type: ignore
+                compile_options=self.compile_options,
+                **self.solver_kwargs, # type: ignore
+            )
 
         ## initialize variables 
         solver = Solver.from_kwargs(
@@ -1474,14 +2053,26 @@ class PLPLanguage(ASTModelingLanguage):
             categoricals=categoricals, # type: ignore
             **self.solver_kwargs, # type: ignore 
         )
-
-        ## build the program formula 
-        mapper = solver.solver
-        semantics = PLPSemantics(mapper)
-        tree = ast.parse(program)
-        semantics.visit(tree)
-
-        ## add formulas (biconditionals from rules + exactly-one from ADs)
-        solver.add(semantics.formulas)
-        
+        solver.add(self._formulas(program, solver.solver, vars, keep))
         return solver
+
+    def _roots(self) -> set[str]:
+        """The atoms of the program's queries and evidence."""
+        return {l.replace("~", "") for l in self._query_literals | self._evidence_literals}
+
+    def _categorical_vars(self) -> set[str]:
+        return set(itertools.chain(*self._categoricals))
+
+    @staticmethod
+    def _formulas(program, mapper, vars, keep=None):
+        """The program's formulas in `mapper`: biconditionals from the rules of the
+        derived atoms in `keep` (all, if None) and exactly-one constraints from ADs."""
+        semantics = PLPSemantics(mapper, keep)
+        semantics.visit(ast.parse(program))
+        formulas = semantics.formulas
+        if not formulas and vars:
+            ## a program of facts alone has no constraints: add a tautology so the
+            ## solver still has a formula to build over
+            sym = mapper.Symbol(sorted(vars)[0], return_val=True)
+            formulas = [mapper.Or(sym, mapper.Not(sym))]
+        return formulas
