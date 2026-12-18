@@ -264,8 +264,10 @@ class ProbabilisticProgram:
         """Build the semantic backbone of the program. This can be used to build a symbolic 
         representation of the program, or to build a computational graph for the program. 
         
+        A language whose semantics depends on mutable state (e.g., Imprompt's LM and inputs)
+        sets `rebuild_semantics` to have the solver rebuilt.
         """
-        if self._solver is None:
+        if self._solver is None or getattr(self._language, "rebuild_semantics", False):
             self._solver = self._language.semantics(self._prog_str)
 
     def _cover(self, literals: set[str]) -> None:
