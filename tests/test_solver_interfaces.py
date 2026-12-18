@@ -49,6 +49,19 @@ def test_sdd_sat_count_models_and_dot():
     assert len(built.dot) > 0
 
 
+@pytest.mark.parametrize("dimacs, valid", [
+    ("p cnf 0 0\n", True),       # no clauses: ⊤
+    ("p cnf 0 1\n0\n", False),  # an empty clause: ⊥
+])
+def test_sdd_load_dimacs_without_variables(dimacs, valid):
+    from symprog.solvers.solver_interfaces.sdd import SddMapper
+    s = SddMapper(var_list=["a", "b"])
+    root, quantified = s.load_dimacs(dimacs)
+    assert (root.is_true() if valid else root.is_false())
+    assert quantified == set()
+    assert sorted(s._sym_map) == ["a", "b"]
+
+
 @pytest.mark.skipif(pytest.importorskip("dd") is None, reason="dd (BDD) not available")
 def test_bdd_sat_count_models_and_dot():
     bd = BuildMapper(solver="bdd", var_list=["a", "b", "c"])
