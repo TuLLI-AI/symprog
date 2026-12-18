@@ -514,20 +514,24 @@ class SddMapper(SymbolicMapper[SddNode]):
         import os
         import tempfile
 
+        header = next((l.split() for l in dimacs.splitlines() if l.startswith("p cnf")), None)
+        if header is not None and int(header[2]) == 0:
+            ## no variables left (e.g., the formula simplified to ⊤ or ⊥, or Tseitin removed
+            ## a tautology), which the SDD library cannot read (it crashes) and a vtree over
+            ## no variables is not allowed: a constant, false if there is an (empty) clause
+            names = sorted(str(v) for v in self.var_list)
+            self.manager = SddManager(var_count=max(len(names), 1), auto_gc_and_minimize=True)
+            self._sym_map = {name: self.manager[i + 1] for i, name in enumerate(names)}
+            self._quantified_vars = set()
+            root = self.manager.false() if int(header[3]) > 0 else self.manager.true()
+            return (root, set())
+
         with tempfile.TemporaryDirectory() as tmp, redirect_stdout(io.StringIO()):
             path = os.path.join(tmp, "program.cnf")
             with open(path, "w") as f:
                 f.write(dimacs)
             fnf = Fnf.from_cnf_file(path.encode())
         n = fnf.var_count
-        if n == 0:
-            ## no clauses (e.g., Tseitin removed a tautology): the formula is valid, and
-            ## a vtree over no variables is not allowed
-            names = sorted(str(v) for v in self.var_list)
-            self.manager = SddManager(var_count=max(len(names), 1), auto_gc_and_minimize=True)
-            self._sym_map = {name: self.manager[i + 1] for i, name in enumerate(names)}
-            self._quantified_vars = set()
-            return (self.manager.true(), set())
         order = None if var_order == "natural" else cnf_var_order(dimacs, n, var_order)
         mgr = SddManager.from_vtree(Vtree(var_count=n, var_order=order, vtree_type=vtree))
         mgr.set_options(CompilerOptions(vtree_search_mode=search_period))
