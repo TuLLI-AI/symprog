@@ -164,6 +164,7 @@ def build_from_cnf(
         formulas: list[str] | str, 
         variables: list[str | int], 
         tactic: tuple[str, ...] = ('tseitin-cnf',),  
+        **compile_kwargs,
     ):
     """Build a CNF representation of the formula using the provided mapper. Uses 
     z3/SAT to convert the formula to CNF.
@@ -175,6 +176,9 @@ def build_from_cnf(
              An input Boolean formula as a string or as a list of strings.
         variables: 
             A SymbolicMapper to convert variable names to solver-specific symbols.
+        **compile_kwargs:
+            Options for compiling the CNF, passed to the target solver's `load_dimacs`
+            (for SDDs: `vtree`, `var_order`, `search_period`, `post_minimize`).
     """
     from .mapper import MapperRegistry
 
@@ -189,5 +193,5 @@ def build_from_cnf(
 
     ### create target solver 
     solver = MapperRegistry.build_instance(stype, var_list=variables)
-    formula, aux_vars = solver.load_dimacs(dimacs)  # type: ignore
+    formula, aux_vars = solver.load_dimacs(dimacs, **compile_kwargs)  # type: ignore
     return (solver, formula, aux_vars)

@@ -188,19 +188,17 @@ class Semiring(SemiringBase):
             if self.log_prob:
                 atom_weight = self._mgr.log(atom_weight)
 
-        ##  handle evidence    
+        ## a literal contradicting the evidence or the query has no models; checked for
+        ## both before evidence sets a weight, so a query contradicting the evidence
+        ## (e.g. query `b` given `~b`) gives 0 rather than being ignored
+        if (1 - polarity, str(identifier)) in evidence or (1 - polarity, str(identifier)) in query:
+            return self.zero()
+
+        ##  handle evidence
         if (polarity, str(identifier)) in evidence:
-            return self.one() 
-        elif (1 - polarity, str(identifier)) in evidence:  #and (identifier not in categoricals):
-            return self.zero()
-        
-        ## queries 
-        if (polarity, str(identifier)) in query:
-            return atom_weight 
-        elif (1 - polarity, str(identifier)) in query: 
-            return self.zero()
-        
-        return atom_weight 
+            return self.one()
+
+        return atom_weight
     
 class SymbolicSemiring(SemiringBase):
     """Base class for symbolic semiring implementations. 
