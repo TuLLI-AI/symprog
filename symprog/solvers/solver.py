@@ -257,11 +257,11 @@ class Solver(Generic[T, I, O]):
         formulas = [formulas] if not isinstance(formulas, list) else formulas
 
         if isinstance(formulas[0], str):
-            var_list: set[str] = extract_vars(formulas)
+            var_list: list[str] = extract_vars(formulas)
 
             if self._solver is None:
                 self._solver = MapperRegistry.build_instance(
-                    name=self._stype, var_list=set(var_list)
+                    name=self._stype, var_list=var_list
                 )
             for var in var_list:
                 if var not in self._solver.var_list:
@@ -296,7 +296,7 @@ class Solver(Generic[T, I, O]):
             )
         
         if isinstance(formula, str):
-            var_list: set[str] = extract_vars(formula)
+            var_list: set[str] = set(extract_vars(formula))
             if not var_list.issubset(set(self._solver.var_list)):
                 # warnings.warn(
                 #     "Conditioning formula contains variables not in the base formulas..."
@@ -1010,7 +1010,7 @@ class Solver(Generic[T, I, O]):
         if formulas is None: 
             raise ValueError("Initialization through CNF requires specifying formulas upfront.")
         if var_list is None: 
-            var_list = list(extract_vars(formulas))
+            var_list = extract_vars(formulas)
 
         # if conditional is not None: 
         #     warnings.warn(
@@ -1098,7 +1098,7 @@ class Solver(Generic[T, I, O]):
                 )
             else: 
                 solver = MapperRegistry.build_instance(
-                    name=stype, var_list=set(var_list), **kwargs
+                    name=stype, var_list=list(dict.fromkeys(var_list)), **kwargs
                 )   
 
         if var_weights:

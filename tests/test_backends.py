@@ -55,11 +55,56 @@ def test_backend_sat(stype):
     s.add(["Not(b)"])
     assert not _is_sat(s.query(mode="SAT"))
 
-@pytest.mark.parametrize("stype", ["bdd", "z3", "sympy", "pysat"])
+@pytest.mark.parametrize("stype", ["z3", "sympy", "pysat"])
 def test_backend_without_wmc_raises(stype):
     s = build(stype)
     with pytest.raises(NotImplementedError):
         s.query(mode="Prob")
+
+## weighted inference on BDDs (most of it is checked by running the semiring, gradient and
+## solver suites on both backends; see `solver_backend` in tests/conftest.py)
+
+@pytest.mark.parametrize("mode", ["Prob", "LogProb", "Count", "Viterbi", "LogViterbi", "Fuzzy", "Entropy"])
+def test_bdd_matches_sdd_with_categoricals_and_aux_vars(mode):
+    ## a one-hot categorical over {x1, x2, x3}, with an auxiliary variable defined from it
+    formulas = [
+        "Or(Or(x1, x2), x3)",
+        "Not(And(x1, x2))", "Not(And(x1, x3))", "Not(And(x2, x3))",
+        "Biconditional(h, Or(x1, x2))",
+        "Implies(h, y)",
+    ]
+    out = []
+    for stype in ["sdd", "bdd"]:
+        s = Solver.from_kwargs(
+            stype=stype,
+            var_list=["x1", "x2", "x3", "h", "y"],
+            var_weights={"x1": 0.2, "x2": 0.5, "x3": 0.3, "y": 0.7},
+            aux_vars={"h"},
+            categoricals={"x1", "x2", "x3"},
+        )
+        s.add(formulas)
+        out.append(float(s.query(mode=mode).inference))
+        if mode in ("Prob", "LogProb"):
+            out.append(float(s.query(mode=mode, query="y", evidence="~x3").inference))
+    assert out[: len(out) // 2] == pytest.approx(out[len(out) // 2 :], abs=1e-6)
+
+def test_bdd_wmc_does_not_recurse():
+    import inspect
+    import sys
+    n = 300
+    variables = [f"v{i}" for i in range(n)]
+    s = Solver.from_kwargs(stype="bdd", var_list=variables, var_weights={v: 0.5 for v in variables})
+    ## a chain v0 -> v1 -> ... -> v{n-1}, whose BDD is n levels deep, with n + 1 models
+    s.add([f"Implies(v{i}, v{i + 1})" for i in range(n - 1)])
+    s.formula
+    ## the traversal is iterative, so it runs with far less stack than the BDD's depth
+    limit = sys.getrecursionlimit()
+    sys.setrecursionlimit(len(inspect.stack()) + 100)
+    try:
+        count = s.query(mode="Count").inference
+    finally:
+        sys.setrecursionlimit(limit)
+    assert float(count) == n + 1
 
 def test_sdd_models_include_irrelevant_variables():
     s = build(formulas=["c", "Not(e)", "Or(Or(Not(e), c), Not(f))"], weights=None)

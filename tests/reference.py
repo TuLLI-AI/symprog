@@ -89,8 +89,16 @@ def reference(mode, formulas, weights, evidence=None):
         return -sum(p / Z * math.log(p / Z) for p in probs if p > 0)
     raise ValueError(mode)
 
+## the solver backend used by `build` and `new_solver`; the `solver_backend` fixture
+## (tests/conftest.py) runs a test once per backend with weighted inference
+STYPE = "sdd"
+WMC_BACKENDS = ["sdd", "bdd"]
+
+def new_solver(**kwargs):
+    return Solver(_stype=STYPE, **kwargs)
+
 def build(formulas, weights, container_type="pytorch"):
-    s = Solver()
+    s = new_solver()
     s.add(formulas)
     s.add_weights(weights, container_type=container_type)
     return s

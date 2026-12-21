@@ -16,6 +16,8 @@ from symprog.solvers.semiring import SemiringRegistry
 
 from .reference import CASES, _models, _model_prob, _sympy_formula, build, reference, value
 
+pytestmark = pytest.mark.usefixtures("solver_backend")
+
 WEIGHT_BACKENDS = ["pytorch", "fast_pytorch", "python"]
 
 ## modes compared numerically against brute force below
