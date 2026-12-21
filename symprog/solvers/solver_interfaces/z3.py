@@ -31,9 +31,11 @@ class Z3Mapper(SATMapper[BoolRef]):
         Arguments: 
             symbol: The symbol to be added. 
         """
-        if symbol in self._sym_map:
-            raise ValueError(f"Symbol {symbol} already exists in the mapper.")
-        self._sym_map[str(symbol)] = z3.Bool(symbol)
+        name = str(symbol)
+        if name in self._sym_map:
+            raise ValueError(f"Symbol {name} already exists in the mapper.")
+        self._sym_map[name] = z3.Bool(symbol)
+        self._track_symbol(name)
 
     def Or(self, obj1: BoolRef, obj2: BoolRef) -> BoolRef:
         """Implementation of logical `Or`.

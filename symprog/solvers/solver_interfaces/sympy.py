@@ -25,10 +25,11 @@ class SympyMapper(SymbolicMapper[SympyBoolean]):
         Arguments: 
             symbol: The symbol to be added. 
         """
-        if symbol in self._sym_map:
-            raise ValueError(f"Symbol already in map: {symbol}")  
-        self._sym_map[str(symbol)] = sympy.Symbol(symbol)          
-        #return sympy.Symbol(symbol)
+        name = str(symbol)
+        if name in self._sym_map:
+            raise ValueError(f"Symbol already in map: {name}")
+        self._sym_map[name] = sympy.Symbol(symbol)
+        self._track_symbol(name)
     
     def Or(self, obj1: SympyBoolean, obj2: SympyBoolean) -> SympyBoolean:
         """Implementation of logical `Or`.

@@ -39,7 +39,7 @@ class BddMapper(SymbolicMapper[Function]):
         self.bdd.declare(name)
         node = self.bdd.var(name)
         self._sym_map[name] = node
-        #return node
+        self._track_symbol(name)
 
     def Or(self, obj1: Function, obj2: Function) -> Function:
         """Implementation of logical `Or`.

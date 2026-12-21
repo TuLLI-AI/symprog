@@ -19,7 +19,9 @@ class SymbolicMapper(UtilBase, Generic[T]):
         Arguments: 
             var_list: Optional list of variables to initialize the mapper with.
         """
-        self.var_list: list[int | str] = [] if var_list is None else var_list
+        ## (a copy: symbols added later are appended to it, see `_track_symbol`)
+        self.var_list: list[int | str] = [] if var_list is None else list(var_list)
+        self._listed: set[str] = {str(v) for v in self.var_list}
         self._sym_map: dict[str, T] = {}
         self._init_symbols()
 
@@ -31,6 +33,19 @@ class SymbolicMapper(UtilBase, Generic[T]):
         for var in self.var_list:
             self.add_symbol(var)
             #self._sym_map[var] = self.add_symbol(var) 
+
+    def __contains__(self, s) -> bool:
+        """Whether the mapper has a symbol named `s`."""
+        return str(s) in self._sym_map
+
+    def _track_symbol(self, name: str) -> None:
+        """Records a symbol added after initialization in `var_list`, which lists all the
+        mapper's variables (and is used, e.g., to build symbolic weights). Called by the
+        `add_symbol` implementations."""
+        listed = self.__dict__.setdefault("_listed", {str(v) for v in self.var_list})
+        if name not in listed:
+            listed.add(name)
+            self.var_list.append(name)
 
     def __getitem__(self, s) -> T:
         ### returns underlying symbolic encoding for a symbol
