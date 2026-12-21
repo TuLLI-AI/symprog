@@ -350,6 +350,38 @@ def test_klay_rejects_categoricals():
     assert float(out.reshape(-1)[0]) == pytest.approx(float(s.query().inference), abs=1e-6)
     assert float(s.query().inference) == pytest.approx(0.94, abs=1e-6)
 
+## programs with an auxiliary variable `h` (weight 1 for both of its literals): klay used
+## to force auxiliary variables true, which was only right when the formula did too
+AUX_WEIGHTS = {"x1": 0.2, "x2": 0.5, "y": 0.7}
+AUX_CASES = {
+    "defined": ["Biconditional(h, Or(x1, x2))", "Implies(h, y)"],
+    "defined_forced_true": ["Biconditional(h, Or(x1, x2))", "h", "Implies(h, y)"],
+    "defined_used_negated": ["Biconditional(h, And(x1, x2))", "Or(Not(h), y)"],
+    "undetermined": ["Or(h, x1)", "Implies(h, y)"],
+}
+
+@klay_only
+@pytest.mark.parametrize("mode", sorted(KLAY_MODES))
+@pytest.mark.parametrize("case", sorted(AUX_CASES))
+def test_klay_auxiliary_variables(case, mode):
+    s = Solver.from_kwargs(var_list=list(AUX_WEIGHTS) + ["h"], var_weights=AUX_WEIGHTS, aux_vars={"h"})
+    s.add(AUX_CASES[case])
+    expected = float(s.query(mode=mode).inference)
+    for backend in ["fx", "klay"]:
+        module = s.tensorize(mode=mode, backend=backend)
+        ## the auxiliary variable is not an input (fx also leaves out unused variables)
+        assert "h" not in module.input_symbols
+        out = module(**{name: torch.tensor([AUX_WEIGHTS[name]]) for name in module.input_symbols})
+        assert float(out.reshape(-1)[0]) == pytest.approx(expected, abs=1e-5), backend
+
+@klay_only
+def test_klay_auxiliary_variables_known_values():
+    s = Solver.from_kwargs(var_list=list(AUX_WEIGHTS) + ["h"], var_weights=AUX_WEIGHTS, aux_vars={"h"})
+    s.add(AUX_CASES["defined"])
+    module = s.tensorize(mode="Prob", backend="klay")
+    ## P(h -> y) with h <-> x1 | x2: 1 - P(x1 | x2) * P(~y) = 1 - 0.6 * 0.3 (klay gave 0.42)
+    assert float(module(torch.tensor([0.2, 0.5, 0.7]))) == pytest.approx(0.82, abs=1e-6)
+
 @klay_only
 def test_klay_unsupported_solvers_and_conditionals():
     formulas, weights = CASES["implies"]

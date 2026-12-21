@@ -23,7 +23,9 @@ class _KlayCircuit(nn.Module):
     """Maps packed inputs `x[..., D]` (probabilities, ordered as the module's input symbols)
     to the positive and negative literal weights of a KLay circuit module (ordered by SDD
     variable id, as `[batch, num_vars]`), and evaluates the circuit. Variables that are not
-    inputs (e.g., auxiliary variables) get weights 1 and 0, so they do not affect the result.
+    inputs (e.g., auxiliary variables) get weight 1 for both of their literals, as in
+    `Semiring.assignment`, so they do not affect the result (in max-based semirings, their
+    smoothing gadgets are max(1, 1) = 1).
     """
     def __init__(self, circuit: nn.Module, input_ids: list[int], num_vars: int, log_space: bool) -> None:
         super().__init__()
@@ -35,11 +37,15 @@ class _KlayCircuit(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         batch_shape = x.shape[:-1]
         flat = x.reshape(-1, x.shape[-1])
-        pos = flat.new_ones(flat.shape[0], self.num_vars).index_copy(-1, self.input_ids, flat)
+        ones = flat.new_ones(flat.shape[0], self.num_vars)
         if self.log_space:
-            pos, neg = torch.log(pos), torch.log1p(-pos)
+            ## (log1p for the negative literals, for precision near 1)
+            zeros = torch.zeros_like(ones)
+            pos = zeros.index_copy(-1, self.input_ids, torch.log(flat))
+            neg = zeros.index_copy(-1, self.input_ids, torch.log1p(-flat))
         else:
-            neg = 1 - pos
+            pos = ones.index_copy(-1, self.input_ids, flat)
+            neg = ones.index_copy(-1, self.input_ids, 1 - flat)
         out = self.circuit(pos, neg)
         return out.reshape(batch_shape)
 
