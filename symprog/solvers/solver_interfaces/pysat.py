@@ -275,7 +275,7 @@ class PysatMapper(SymbolicMapper[Formula]):
     def compile(
         self,
         formula: Formula,
-        sat_prune: bool = True,
+        sat_prune: bool = False,
         branching: str = "auto",
         solver_name: str = "m22",
     ):
@@ -286,7 +286,9 @@ class PysatMapper(SymbolicMapper[Formula]):
 
         Arguments:
             formula: The formula to compile.
-            sat_prune: Whether to cut off unsatisfiable branches with a CDCL SAT solver.
+            sat_prune: Whether to cut off unsatisfiable branches with a CDCL SAT solver
+                (off by default: unit propagation catches nearly all of them, so on typical
+                problems pruning leaves the circuit unchanged and only adds solver calls).
             branching: The branching heuristic (see `ddnnf.compile_cnf`).
             solver_name: The pysat solver used for pruning.
 
@@ -328,11 +330,11 @@ class PysatMapper(SymbolicMapper[Formula]):
         conditioning: set[str] | None = None,
         categoricals: set[str] | None = None,
         query: set[str] | None = None,
-        sat_prune: bool = True,
+        sat_prune: bool = False,
         **kwargs,
     ):
         """EXPERIMENTAL: algebraic weighted model counting by compiling the formula into a
-        decision-DNNF circuit with a DPLL search guided by a SAT solver (see `compile`),
+        decision-DNNF circuit with an exhaustive DPLL search (see `compile`),
         then evaluating the circuit in the semiring, with the same conventions as the SDD
         and BDD mappers (evidence, queries, conditioning, auxiliary variables and
         categoricals are handled by `semiring.assignment`).
@@ -349,7 +351,7 @@ class PysatMapper(SymbolicMapper[Formula]):
             categoricals: Variables of categorical (one-of) groups.
             query: Query literals; forces smoothing (as with SDDs).
             sat_prune: Whether the compilation cuts off unsatisfiable branches with a
-                CDCL SAT solver.
+                CDCL SAT solver (off by default; see `compile`).
             **kwargs: `smoothing` forces smoothing, and `trace` is an optional dict
                 filled with the value of each circuit node and of the root.
         """

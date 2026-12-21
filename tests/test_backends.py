@@ -117,6 +117,14 @@ def test_pysat_weighted_inference_is_experimental():
         warnings.simplefilter("error", symprog.ExperimentalWarning)
         s.query(mode="LogProb")
 
+@pytest.mark.filterwarnings("ignore::symprog.ExperimentalWarning")
+@pytest.mark.parametrize("mode", ["Prob", "LogProb", "Viterbi", "Entropy"])
+def test_pysat_sat_pruning_gives_the_same_results(mode):
+    expected = float(build("sdd").query(mode=mode).inference)
+    s = build("pysat")
+    assert float(s.query(mode=mode).inference) == pytest.approx(expected, abs=1e-6)
+    assert float(s.query(mode=mode, sat_prune=True).inference) == pytest.approx(expected, abs=1e-6)
+
 def test_sdd_models_include_irrelevant_variables():
     s = build(formulas=["c", "Not(e)", "Or(Or(Not(e), c), Not(f))"], weights=None)
     models = _sorted_models(s.models())
