@@ -1,12 +1,21 @@
+import warnings
+
 from pysat.solvers import Solver
 from pysat.formula import Formula, Atom, Implies, Or, And, Neg
 from itertools import product
-from typing import Optional
+from typing import Any, Optional
 
 from ..solver_utils import ModelOutput, SATOutput
 from ..mapper import SymbolicMapper, MapperRegistry
+from ...base import ExperimentalWarning
 
 __all__ = ["PysatMapper"]
+
+class _IntCount:
+    """Model counting with Python integers (exact, for circuits with many models)."""
+    true, false = 1, 0
+    sum = staticmethod(lambda x, y: x + y)
+    product = staticmethod(lambda x, y: x * y)
 
 @MapperRegistry(name = "pysat")
 class PysatMapper(SymbolicMapper[Formula]):
@@ -96,6 +105,102 @@ class PysatMapper(SymbolicMapper[Formula]):
         """Internal representation of the true primitive."""
         return Atom(True)
     
+    def clausify(self, formula: Formula) -> tuple[list[list[int]], dict[int, str]]:
+        """Tseitin clausification of `formula`, memoized over its DAG (pysat's own
+        clausification walks the formula as a tree, which takes exponential time on
+        formulas with shared subformulas, e.g., chains of XORs), with full equivalences
+        for the auxiliary variables (so that each model of the formula extends to exactly
+        one model of the clauses, as needed for counting), and constant folding.
+
+        Variable ids are owned by the mapper (not pysat's global pool): the mapper's
+        variables are 1, ..., n (in the order they were added), and the auxiliary
+        variables follow.
+
+        Arguments:
+            formula: The formula to clausify.
+
+        Returns:
+            The clauses, and a map from the variable ids to the names of the mapper's
+            variables, and to `_tseitin<id>` for the auxiliary variables.
+        """
+        names = {i + 1: name for i, name in enumerate(self._sym_map)}
+        ids = {name: i for i, name in names.items()}
+        top = len(names)
+        clauses: list[list[int]] = []
+        TRUE, FALSE = "true", "false"
+        memo: dict[int, Any] = {}
+
+        def lit_of(node):
+            return memo[id(node)]
+
+        def negate(l):
+            return FALSE if l == TRUE else TRUE if l == FALSE else -l
+
+        def define(kind, lits):
+            """A literal equivalent to the AND/OR of `lits` (with constant folding)."""
+            nonlocal top
+            absorbing, neutral = (FALSE, TRUE) if kind == "and" else (TRUE, FALSE)
+            if absorbing in lits:
+                return absorbing
+            lits = list(dict.fromkeys(l for l in lits if l != neutral))
+            if not lits:
+                return neutral
+            if len(lits) == 1:
+                return lits[0]
+            if any(-l in lits for l in lits):
+                return absorbing
+            top += 1
+            x = top
+            names[x] = f"_tseitin{x}"
+            if kind == "and":  ## x ↔ l1 ∧ ... ∧ lk
+                clauses.extend([-x, l] for l in lits)
+                clauses.append([x] + [-l for l in lits])
+            else:              ## x ↔ l1 ∨ ... ∨ lk
+                clauses.extend([x, -l] for l in lits)
+                clauses.append([-x] + lits)
+            return x
+
+        stack = [(formula, False)]
+        while stack:
+            node, expanded = stack.pop()
+            if id(node) in memo:
+                continue
+            if isinstance(node, Atom):
+                obj = node.object
+                if obj is True or obj is False:
+                    memo[id(node)] = TRUE if obj else FALSE
+                else:
+                    if str(obj) not in ids:
+                        raise ValueError(f"Unknown symbol variable: {obj}")
+                    memo[id(node)] = ids[str(obj)]
+                continue
+            if isinstance(node, Neg):
+                children = [node.subformula]
+            elif isinstance(node, Implies):
+                children = [node.left, node.right]
+            elif isinstance(node, (And, Or)):
+                children = list(node.subformulas)
+            else:
+                raise ValueError(f"Unsupported pysat formula: {type(node).__name__}")
+            if not expanded:
+                stack.append((node, True))
+                stack.extend((c, False) for c in children if id(c) not in memo)
+                continue
+            if isinstance(node, Neg):
+                memo[id(node)] = negate(lit_of(node.subformula))
+            elif isinstance(node, Implies):
+                memo[id(node)] = define("or", [negate(lit_of(node.left)), lit_of(node.right)])
+            else:
+                kind = "and" if isinstance(node, And) else "or"
+                memo[id(node)] = define(kind, [lit_of(c) for c in children])
+
+        root = lit_of(formula)
+        if root == FALSE:
+            clauses.append([])
+        elif root != TRUE:
+            clauses.append([root])
+        return clauses, names
+
     def _sat_interface(
         self, 
         formula: Formula, 
@@ -109,7 +214,10 @@ class PysatMapper(SymbolicMapper[Formula]):
             formula: The formula to check for satisfiability. 
             solver_name: The name of the pysat solver to use (defaults to `m22`, or minisat).
         """
-        with Solver(name=solver_name, bootstrap_with=formula, **kwargs) as solver:
+        clauses, _ = self.clausify(formula)
+        if any(len(c) == 0 for c in clauses):
+            return ("no", None)
+        with Solver(name=solver_name, bootstrap_with=clauses, **kwargs) as solver:
             output = solver.solve()
             sat = "yes" if output else "no"
             details = None
@@ -126,18 +234,20 @@ class PysatMapper(SymbolicMapper[Formula]):
         Arguments: 
             formula: The formula to enumerate models for. 
         """
-        ## pysat clausifies formulas using a global variable pool (with auxiliary Tseitin 
-        ## variables), so map pool ids back to the mapper's symbols and project out the rest
-        with Solver(bootstrap_with=formula, name=solver_name, **kwargs) as solver: # type: ignore 
-            ## (the pool is populated when the formula is clausified, i.e., after bootstrapping)
-            vpool = Formula.export_vpool()
-            var_map = {
-                vpool.obj2id[atom]: name for name, atom in self._sym_map.items()
-                if atom in vpool.obj2id
-            }
-            free_vars = [name for name in self._sym_map if name not in var_map.values()]
-            seen = set()
-
+        ## the clauses are renumbered compactly, as the SAT solver would otherwise create
+        ## (and enumerate the values of) every variable below the largest id
+        clauses, names = self.clausify(formula)
+        compact = {v: i + 1 for i, v in enumerate(sorted({abs(l) for c in clauses for l in c}))}
+        clauses = [[compact[abs(l)] * (1 if l > 0 else -1) for l in c] for c in clauses]
+        var_map = {
+            compact[vid]: name for vid, name in names.items()
+            if name in self._sym_map and vid in compact
+        }
+        free_vars = [name for name in self._sym_map if name not in var_map.values()]
+        if any(len(c) == 0 for c in clauses):
+            return
+        seen = set()
+        with Solver(bootstrap_with=clauses, name=solver_name, **kwargs) as solver: # type: ignore 
             for model in solver.enum_models(): # type: ignore 
                 assignment = {var_map[abs(lit)]: (lit > 0) for lit in model if abs(lit) in var_map} # type: ignore 
                 for values in product([False, True], repeat=len(free_vars)):
@@ -148,116 +258,135 @@ class PysatMapper(SymbolicMapper[Formula]):
                         yield full
 
     def _count_interface(self, formula: Formula, **kwargs) -> tuple[int, None]:
-        """Interface for model counting. Works by exhaustively enumerating models.
-
-        WARNING: This method is not optimized and should only be used for small formulas.
+        """Interface for model counting, by compiling the formula (see `compile`) and
+        counting the models of the circuit, exactly (with Python integers).
 
         Arguments: 
             formula: The formula to count models for. 
         """
-        count = 0
-        for _ in self._model_enumeration(formula):
-            count += 1
+        circuit, names = self.compile(formula)
+        count = circuit.evaluate(
+            _IntCount(),
+            literal=lambda l: 1,
+            smooth_vars=[vid for vid, name in names.items() if name in self._sym_map],
+        )
         return (count, None)
     
-    def wmc_interface(self, formula: Formula, semiring, **kwargs):
-        """Weighted model counting is not yet implemented for pysat."""
-        raise NotImplementedError(
-            "WMC over pysat formulas not yet implemented; use the 'sdd' solver for weighted inference."
+    def compile(
+        self,
+        formula: Formula,
+        sat_prune: bool = True,
+        branching: str = "auto",
+        solver_name: str = "m22",
+    ):
+        """EXPERIMENTAL: compiles `formula` into a decision-DNNF circuit, by exhaustive DPLL
+        search over its (Tseitin) clausification (see the `ddnnf` module of the solver
+        interfaces). The circuit is cached, so that it is compiled once for all queries on
+        the formula.
+
+        Arguments:
+            formula: The formula to compile.
+            sat_prune: Whether to cut off unsatisfiable branches with a CDCL SAT solver.
+            branching: The branching heuristic (see `ddnnf.compile_cnf`).
+            solver_name: The pysat solver used for pruning.
+
+        Returns:
+            A `(circuit, names)` pair, where `names` maps the variable ids of the circuit
+            to the names of the mapper's variables, and to `_tseitin<id>` for the
+            auxiliary variables of the clausification (see `clausify`).
+        """
+        from .ddnnf import compile_cnf
+
+        cache = self.__dict__.setdefault("_compiled", {})
+        key = (id(formula), sat_prune, branching)
+        if key in cache and cache[key][0] is formula:
+            return cache[key][1]
+        warnings.warn(
+            "Compilation with the pysat solver (used for its weighted inference and model "
+            "counting) is experimental: it is slower and gives larger circuits than the "
+            "sdd solver on many problems, and its API may change.",
+            ExperimentalWarning,
+            stacklevel=3,
         )
 
-    # def wmc_interface(
-    #     self,
-    #     formula: Formula,
-    #     semiring: SemiringSolver,
-    #     *,
-    #     solver_name: str = "m22",
-    #     **kwargs,
-    # ) -> any:
-    #     """DPLL-style algebraic model counting using PySAT as a SAT oracle.
+        clauses, names = self.clausify(formula)
 
-    #     This explores a full decision tree over the mapper's variables
-    #     (`self._sym_map` / `var_list`), pruning branches that are UNSAT and
-    #     combining branch values using the semiring.
+        if sat_prune and not any(len(c) == 0 for c in clauses):
+            with Solver(name=solver_name, bootstrap_with=clauses) as sat:
+                circuit = compile_cnf(clauses, sat_solver=sat, branching=branching)
+        else:
+            circuit = compile_cnf(clauses, branching=branching)
+        cache[key] = (formula, (circuit, names))
+        return circuit, names
 
-    #     Semantics:
-    #         - Variable set for the semiring is exactly the mapper's variables.
-    #         - For each v in that set we branch on v=0 and v=1.
-    #         - At each branch we multiply the child's WMC by w(v=b).
-    #         - Leaves where the CNF is SAT under a *complete* assignment return
-    #           semiring.true (all assignment weights have been accumulated).
-    #         - UNSAT leaves return semiring.false.
+    def wmc_interface(
+        self,
+        formula: Formula,
+        semiring,
+        evidence: set[str] | None = None,
+        aux_vars: set[str] | None = None,
+        conditioning: set[str] | None = None,
+        categoricals: set[str] | None = None,
+        query: set[str] | None = None,
+        sat_prune: bool = True,
+        **kwargs,
+    ):
+        """EXPERIMENTAL: algebraic weighted model counting by compiling the formula into a
+        decision-DNNF circuit with a DPLL search guided by a SAT solver (see `compile`),
+        then evaluating the circuit in the semiring, with the same conventions as the SDD
+        and BDD mappers (evidence, queries, conditioning, auxiliary variables and
+        categoricals are handled by `semiring.assignment`).
 
-    #     This implicitly performs smoothing: variables that never occur in the
-    #     CNF are still branched on, so you get factors
-    #         Σ_b w(v=b)
-    #     for each such variable, as desired for general AMC.
+        The auxiliary (Tseitin) variables of the clausification are determined by the
+        mapper's variables, so they are given weight one and are not smoothed over.
 
-    #     WARNING: This is exponential in the number of variables and intended
-    #     as a pedagogical / small-instance implementation, not a sharpSAT-level
-    #     solver.
-    #     """
-    #     # Variables that define the semiring domain
-    #     var_names = list(self._sym_map.keys())
-    #     n_vars = len(var_names)
+        Arguments:
+            formula: The formula.
+            semiring: The semiring instance that defines the computation.
+            evidence: Evidence literals (e.g., "a" or "~a").
+            aux_vars: Auxiliary variables, which are not smoothed over.
+            conditioning: Conditioning literals.
+            categoricals: Variables of categorical (one-of) groups.
+            query: Query literals; forces smoothing (as with SDDs).
+            sat_prune: Whether the compilation cuts off unsatisfiable branches with a
+                CDCL SAT solver.
+            **kwargs: `smoothing` forces smoothing, and `trace` is an optional dict
+                filled with the value of each circuit node and of the root.
+        """
+        circuit, names = self.compile(formula, sat_prune=sat_prune)
 
-    #     # Map from user variable name -> PySAT integer id
-    #     var2id: dict[str, int] = {
-    #         vname: atom.name for vname, atom in self._sym_map.items()
-    #     }
+        def literals(lits):
+            return set(
+                (1 if "~" not in str(var) else 0, str(var).replace("~", ""))
+                for var in (lits or set())
+            )
+        queries = literals(query)
+        tseitin = {name for name in names.values() if name not in self._sym_map}
+        aux = set(aux_vars or set())
+        asdict = {
+            "evidence"     : literals(evidence),
+            "conditioning" : literals(conditioning),
+            "aux_vars"     : aux,
+            "categoricals" : categoricals or set(),
+            "query"        : queries,
+        }
+        smoothing = semiring.requires_smoothing or kwargs.get("smoothing", False) or bool(queries)
 
-    #     # Cache: key = tuple of assumption literals (sorted), value = semiring value
-    #     cache: dict[tuple[int, ...], any] = {}
+        weights: dict[int, Any] = {}
+        def literal(l: int) -> Any:
+            if l not in weights:
+                name = names[abs(l)]
+                ## Tseitin variables are not variables of the program: their literals are
+                ## the identity of ⊗ (e.g., they are not part of Viterbi assignments)
+                weights[l] = semiring.one() if name in tseitin else semiring.assignment(
+                    name, 1 if l > 0 else 0, **asdict
+                )
+            return weights[l]
 
-    #     # Use a single incremental solver; each call uses its own assumption set.
-    #     with Solver(name=solver_name, bootstrap_with=formula, **kwargs) as solver:
-
-    #         def amc(depth: int, current_lits: Tuple[int, ...]) -> Any:
-    #             """Recursive AMC over a fixed variable order.
-
-    #             Args:
-    #                 depth: how many variables from var_names have been decided.
-    #                 current_lits: tuple of assumption literals (sorted).
-
-    #             Returns:
-    #                 Semiring value for all models consistent with current_lits.
-    #             """
-    #             # Caching on the current partial assignment
-    #             if current_lits in cache:
-    #                 return cache[current_lits]
-
-    #             # Check satisfiability under the current partial assignment
-    #             if not solver.solve(assumptions=list(current_lits)):
-    #                 val = semiring.false
-    #             else:
-    #                 if depth == n_vars:
-    #                     # All mapper variables are assigned. The CNF is SAT under
-    #                     # this complete assignment (over mapper vars), so the
-    #                     # remaining contribution from below is just semiring.true.
-    #                     val = semiring.true
-    #                 else:
-    #                     # Branch on the next variable in a fixed order
-    #                     vname = var_names[depth]
-    #                     vid = var2id[vname]
-
-    #                     # Branch 0: vname = 0  (False)
-    #                     lits0 = tuple(sorted(current_lits + (-vid,)))
-    #                     v0 = amc(depth + 1, lits0)
-    #                     w0 = semiring.assignment(vname, 0)
-    #                     branch0 = semiring.product(w0, v0)
-
-    #                     # Branch 1: vname = 1  (True)
-    #                     lits1 = tuple(sorted(current_lits + (vid,)))
-    #                     v1 = amc(depth + 1, lits1)
-    #                     w1 = semiring.assignment(vname, 1)
-    #                     branch1 = semiring.product(w1, v1)
-
-    #                     # Combine branches with semiring sum (logical OR)
-    #                     val = semiring.sum(branch0, branch1)
-
-    #             cache[current_lits] = val
-    #             return val
-
-    #         result = amc(0, tuple())
-
-    #     return result
+        smooth_vars = [
+            vid for vid, name in names.items() if name in self._sym_map and name not in aux
+        ]
+        return circuit.evaluate(
+            semiring, literal, smooth_vars=smooth_vars, smoothing=smoothing,
+            trace=kwargs.get("trace"),
+        )

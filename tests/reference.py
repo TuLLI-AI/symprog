@@ -92,7 +92,7 @@ def reference(mode, formulas, weights, evidence=None):
 ## the solver backend used by `build` and `new_solver`; the `solver_backend` fixture
 ## (tests/conftest.py) runs a test once per backend with weighted inference
 STYPE = "sdd"
-WMC_BACKENDS = ["sdd", "bdd"]
+WMC_BACKENDS = ["sdd", "bdd", "pysat"]
 
 def new_solver(**kwargs):
     return Solver(_stype=STYPE, **kwargs)

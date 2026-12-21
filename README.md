@@ -242,7 +242,8 @@ Not every backend supports every feature yet:
 | --- | --- | --- | --- |
 | `sdd` solver (default) | ✅ | ✅ | ✅ |
 | `bdd` solver | ✅ | ✅ | ✅ |
-| `z3`, `sympy`, `pysat` solvers | ✅ | ❌ not yet implemented | n/a |
+| `pysat` solver (**experimental**) | ✅ | ✅ | ✅ |
+| `z3`, `sympy` solvers | ✅ | ❌ not yet implemented | n/a |
 | `pytorch` weights (default) | | ✅ | ✅ |
 | `python` weights | | ✅ | ❌ |
 | `sympy` / `symengine` symbolic weights | | ✅ | ✅ (symbolic) |
@@ -273,6 +274,10 @@ queries and conditionals, and `klay`, which uses
 [KLay](https://github.com/ML-KULeuven/klay) to evaluate circuits layer by layer
 and supports `Prob`, `LogProb`, `Viterbi`, `LogViterbi` and `Fuzzy`, without
 evidence or conditioning (`pip install "symprog[klay]"`, Python ≥ 3.11).
+
+Weighted inference with the `pysat` solver is **experimental** as well. It compiles
+formulas into decision-DNNF circuits by an exhaustive DPLL search, guided by a SAT
+solver, which is usually slower and gives larger circuits than the `sdd` solver.
 
 Experimental features emit a `symprog.ExperimentalWarning`, which can be
 silenced with:
