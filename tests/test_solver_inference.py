@@ -4,6 +4,10 @@ import math
 
 from symprog import Solver
 
+from . import reference
+
+pytestmark = pytest.mark.usefixtures("solver_backend")
+
 FORMULAS = [
     "Implies(a, b)", # a -> b 
     "And(Or(a, b), Implies(a, c))",
@@ -51,7 +55,7 @@ def manual_conditional_wmc(solver, w, evidence):
 ## basic inference  
 
 def test_basic_inference_prob():
-    solver = Solver()
+    solver = reference.new_solver()
     solver.add(FORMULAS)
     solver.add_weights(WEIGHTS)
 
@@ -61,7 +65,7 @@ def test_basic_inference_prob():
     assert prob(inference) == pytest.approx(0.2598400, abs=1e-5)
 
 def test_basic_inference_logprob():
-    solver = Solver()
+    solver = reference.new_solver()
     solver.add(FORMULAS)
     solver.add_weights(WEIGHTS)
 
@@ -73,7 +77,7 @@ def test_basic_inference_logprob():
 
 def test_from_cnf_matches_direct_no_aux():
     """from_cnf agrees with direct solver when tseitin adds no aux vars."""
-    direct = Solver()
+    direct = reference.new_solver()
     direct.add(FORMULAS)
     direct.add_weights(WEIGHTS)
 
@@ -87,7 +91,7 @@ def test_from_cnf_matches_direct_with_aux():
     """from_cnf agrees with direct solver when tseitin introduces aux vars (biconditional)."""
     formula = ["Biconditional(And(a, b), Or(b, c))"]
 
-    direct = Solver()
+    direct = reference.new_solver()
     direct.add(formula)
     direct.add_weights(WEIGHTS)
 
@@ -106,7 +110,7 @@ def test_from_cnf_known_value():
 
 def test_from_cnf_matches_manual_wmc():
     """from_cnf result matches brute-force model enumeration."""
-    direct = Solver()
+    direct = reference.new_solver()
     direct.add(FORMULAS)
     direct.add_weights(WEIGHTS)
 
@@ -119,7 +123,7 @@ def test_from_cnf_matches_manual_wmc():
 ## conditional inference
 
 def test_conditional_inference_prob():
-    solver = Solver()
+    solver = reference.new_solver()
     solver.add(FORMULAS)
     solver.add_weights(WEIGHTS)
 

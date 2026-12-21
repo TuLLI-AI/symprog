@@ -52,30 +52,28 @@ class _FormulaVarCollector(ast.NodeVisitor):
     """AST visitor to collect variable names from a formula."""
 
     def __init__(self) -> None:
-        self.vars: set[str] = set()
+        self.vars: dict[str, None] = {}  ## ordered by first occurrence
 
     def visit_Name(self, node: ast.Name) -> None:
         if node.id in ALLOWED_FUNCS or node.id.lower() in {"true", "false"}:
             return
-        self.vars.add(node.id)
+        self.vars.setdefault(node.id)
 
-def extract_vars(formulas) -> set[str]:
+def extract_vars(formulas) -> list[str]:
     """Extract variable names from a formula string.
     
     Arguments: 
         formulas: An input Boolean formula as a string or as a list of strings.
     Returns:
-        A set of variable names used in the formula.
+        The variable names used in the formulas, without duplicates, in order of first
+        occurrence (which gives order-sensitive backends, e.g. BDDs, a deterministic and
+        usually sensible variable order).
     """
     formula_list = [formulas] if isinstance(formulas, str) else formulas
-    var_set = set()
+    collector = _FormulaVarCollector()
     for formula in formula_list:
-        tree = ast.parse(formula, mode="eval")
-        collector = _FormulaVarCollector()
-        collector.visit(tree)
-        var_set.update(collector.vars)
-
-    return var_set
+        collector.visit(ast.parse(formula, mode="eval"))
+    return list(collector.vars)
 
 def _build_from_ast(node: ast.AST, mapper: Any) -> object:
     """Recursively build a formula object from an AST node.

@@ -18,6 +18,8 @@ from symprog.solvers.factory import BuildWeights
 
 from .reference import CASES, _models, _model_prob, _sympy_formula, build, reference
 
+pytestmark = pytest.mark.usefixtures("solver_backend")
+
 ## differentiable modes; Viterbi/LogViterbi/Fuzzy are piecewise smooth, and the test
 ## weights are chosen away from their kinks
 SMOOTH_MODES = ["Prob", "LogProb", "Entropy"]

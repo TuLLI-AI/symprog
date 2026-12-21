@@ -241,7 +241,8 @@ Not every backend supports every feature yet:
 | Backend | SAT / model counting / model enumeration | Weighted inference (`Prob`, `Viterbi`, …) | Gradients |
 | --- | --- | --- | --- |
 | `sdd` solver (default) | ✅ | ✅ | ✅ |
-| `bdd`, `z3`, `sympy`, `pysat` solvers | ✅ | ❌ not yet implemented | n/a |
+| `bdd` solver | ✅ | ✅ | ✅ |
+| `z3`, `sympy`, `pysat` solvers | ✅ | ❌ not yet implemented | n/a |
 | `pytorch` weights (default) | | ✅ | ✅ |
 | `python` weights | | ✅ | ❌ |
 | `sympy` / `symengine` symbolic weights | | ✅ | ✅ (symbolic) |
