@@ -276,8 +276,9 @@ and supports `Prob`, `LogProb`, `Viterbi`, `LogViterbi` and `Fuzzy`, without
 evidence or conditioning (`pip install "symprog[klay]"`, Python ≥ 3.11).
 
 Weighted inference with the `pysat` solver is **experimental** as well. It compiles
-formulas into decision-DNNF circuits by an exhaustive DPLL search, guided by a SAT
-solver, which is usually slower and gives larger circuits than the `sdd` solver.
+formulas into decision-DNNF circuits by an exhaustive DPLL search (optionally pruned by
+a CDCL SAT solver, with `sat_prune=True`), which usually gives larger circuits than the
+`sdd` solver, and is slower to compile structured formulas.
 
 Experimental features emit a `symprog.ExperimentalWarning`, which can be
 silenced with:
