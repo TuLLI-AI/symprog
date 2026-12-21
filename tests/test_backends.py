@@ -43,6 +43,7 @@ def test_backend_models_unsatisfiable(stype):
     s = build(stype, formulas=["And(a, Not(a))"], weights=None)
     assert list(s.models()) == []
 
+@pytest.mark.filterwarnings("ignore::symprog.ExperimentalWarning")  ## (pysat counting)
 @pytest.mark.parametrize("stype", SOLVER_BACKENDS)
 def test_backend_fast_count(stype):
     s = build(stype)
@@ -55,7 +56,7 @@ def test_backend_sat(stype):
     s.add(["Not(b)"])
     assert not _is_sat(s.query(mode="SAT"))
 
-@pytest.mark.parametrize("stype", ["z3", "sympy", "pysat"])
+@pytest.mark.parametrize("stype", ["z3", "sympy"])
 def test_backend_without_wmc_raises(stype):
     s = build(stype)
     with pytest.raises(NotImplementedError):
@@ -105,6 +106,16 @@ def test_bdd_wmc_does_not_recurse():
     finally:
         sys.setrecursionlimit(limit)
     assert float(count) == n + 1
+
+def test_pysat_weighted_inference_is_experimental():
+    import symprog
+    s = build("pysat")
+    with pytest.warns(symprog.ExperimentalWarning, match="pysat"):
+        s.query(mode="Prob")
+    ## the compiled circuit is cached: no warning for further queries on the formula
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", symprog.ExperimentalWarning)
+        s.query(mode="LogProb")
 
 def test_sdd_models_include_irrelevant_variables():
     s = build(formulas=["c", "Not(e)", "Or(Or(Not(e), c), Not(f))"], weights=None)

@@ -94,6 +94,7 @@ def test_bdd_sat_count_models_and_dot():
     #_assert_models_have_keys(sec_models, ["a", "b", "c"])
 
 
+@pytest.mark.filterwarnings("ignore::symprog.ExperimentalWarning")  ## (pysat counting)
 @pytest.mark.skipif(pytest.importorskip("pysat") is None, reason="pysat not available")
 def test_pysat_basic_sat_models_and_stats():
     pys = BuildMapper(solver="pysat", var_list=["a", "b", "c"])
@@ -109,11 +110,12 @@ def test_pysat_basic_sat_models_and_stats():
     models = list(pys.Models(formula))
     assert len(models) >= 1
 
-    ## check this, doesn't seem to return variables not in the formula 
-    #_assert_models_have_keys(models, ["a", "b", "c"])
+    ## models include the variables that are not in the formula
+    _assert_models_have_keys(models, ["a", "b", "c"])
+    assert len(models) == 6
     # At least one satisfying assignment for a∨b
     assert any(m["a"] or m["b"] for m in models)
 
     count_out = pys.Count(formula)
     assert isinstance(count_out.inference, int), count_out.inference
-    assert count_out.inference >= 1
+    assert count_out.inference == 6
