@@ -264,7 +264,7 @@ class Solver(Generic[T, I, O]):
                     name=self._stype, var_list=var_list
                 )
             for var in var_list:
-                if var not in self._solver.var_list:
+                if var not in self._solver:
                     self._solver.add_symbol(var)
                     
             formulas = build_formula(
@@ -297,12 +297,12 @@ class Solver(Generic[T, I, O]):
         
         if isinstance(formula, str):
             var_list: set[str] = set(extract_vars(formula))
-            if not var_list.issubset(set(self._solver.var_list)):
+            if not all(var in self._solver for var in var_list):
                 # warnings.warn(
                 #     "Conditioning formula contains variables not in the base formulas..."
                 # )
                 for var in var_list:
-                    if var not in self._solver.var_list:
+                    if var not in self._solver:
                         self._solver.add_symbol(var)
             formula = build_formula(
                 formulas=[formula], mapper=self._solver
@@ -597,7 +597,7 @@ class Solver(Generic[T, I, O]):
                 ## build dummpy weights for symbolic inference
                 weights = self._process_weights(
                     weights=None,
-                    var_list=self._solver.var_list,
+                    var_list=self._weighted_vars(),
                     symbolic=True,
                     container_type=symbolic_backend,
                     boolean=boolean,
@@ -725,7 +725,7 @@ class Solver(Generic[T, I, O]):
         if symbolic is True or boolean is True: 
             weight_mgr = self._process_weights(
                 weights=None,
-                var_list=self._solver.var_list,
+                var_list=self._weighted_vars(),
                 symbolic=True,
                 container_type=symbolic_backend,
                 boolean=boolean,
@@ -825,6 +825,12 @@ class Solver(Generic[T, I, O]):
             return []
         wmap = self._weights.wmap
         return sorted(wmap, key=wmap.get)
+
+    def _weighted_vars(self) -> list[str | int]:
+        """The mapper's variables that carry weights: all but the auxiliary ones (such as
+        the `_F` indicator of conditional formulas)."""
+        aux = {str(v) for v in (self._aux_vars or set())}
+        return [v for v in self._solver.var_list if str(v) not in aux]
 
     def _set_formulas(
         self, formula: T | list[T | str] | None | str = None, conditional: T | str | None = None

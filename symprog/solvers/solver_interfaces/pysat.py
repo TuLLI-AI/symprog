@@ -33,9 +33,11 @@ class PysatMapper(SymbolicMapper[Formula]):
         Arguments: 
             symbol: The symbol to be added. 
         """
-        if symbol in self._sym_map:
-            raise ValueError(f"Symbol already in map: {symbol}")  
-        self._sym_map[str(symbol)] = Atom(symbol)
+        name = str(symbol)
+        if name in self._sym_map:
+            raise ValueError(f"Symbol already in map: {name}")
+        self._sym_map[name] = Atom(symbol)
+        self._track_symbol(name)
 
     def Or(self, obj1: Formula, obj2: Formula) -> Formula:
         """Implementation of logical `Or`.

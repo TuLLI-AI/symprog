@@ -127,11 +127,11 @@ class SddMapper(SymbolicMapper[SddNode]):
         symbol = str(symbol)
         if symbol in self._sym_map:
             raise ValueError(f"Symbol already in map: {symbol}")
-        assert symbol not in self.var_list, "Symbol already in var_list"
 
         self.manager.add_var_after_last()
         var_sdd = self.manager.vars[self.manager.var_count()]
-        self._sym_map[str(symbol)] = var_sdd
+        self._sym_map[symbol] = var_sdd
+        self._track_symbol(symbol)
 
     def Or(self, obj1: SddNode, obj2: SddNode) -> SddNode:
         """Implementation of logical `Or`.

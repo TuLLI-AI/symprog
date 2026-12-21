@@ -125,6 +125,69 @@ def test_pysat_sat_pruning_gives_the_same_results(mode):
     assert float(s.query(mode=mode).inference) == pytest.approx(expected, abs=1e-6)
     assert float(s.query(mode=mode, sat_prune=True).inference) == pytest.approx(expected, abs=1e-6)
 
+## adding formulas incrementally
+
+@pytest.mark.parametrize("stype", SOLVER_BACKENDS)
+def test_variables_added_later_can_be_reused(stype):
+    ## `b` is new in the second `add`, and used again in the third
+    s = Solver(_stype=stype)
+    s.add("a")
+    s.add("Or(a, b)")
+    s.add("And(b, c)")
+    assert set(map(str, s.solver.var_list)) == {"a", "b", "c"}
+    assert "b" in s.solver and "d" not in s.solver
+    assert _sorted_models(s.models()) == _sorted_models([{"a": True, "b": True, "c": True}])
+
+@pytest.mark.parametrize("stype", ["sdd", "bdd", "pysat"])
+def test_weighted_inference_with_variables_added_later(stype):
+    s = Solver(_stype=stype)
+    s.add("a")
+    s.add("Xor(a, b)")
+    s.add("Or(b, c)")
+    s.add_weights({"a": 0.3, "b": 0.6, "c": 0.2})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  ## (pysat is experimental)
+        prob = float(s.query(mode="Prob").inference)
+    assert prob == pytest.approx(0.3 * 0.4 * 0.2, abs=1e-6)  ## a, ~b, c
+
+def test_symbolic_inference_with_variables_added_later():
+    ## symbolic weights are built from the mapper's variables, including those added later
+    s = Solver()
+    s.add("a")
+    s.add("Xor(a, b)")
+    out = s.query(mode="Prob", symbolic=True).inference
+    values = {sym: {"a": 0.3, "b": 0.6}[str(sym)] for sym in out.free_symbols}
+    assert {str(sym) for sym in out.free_symbols} == {"a", "b"}
+    assert float(out.subs(values)) == pytest.approx(0.3 * 0.4)
+
+def test_conditional_with_variables_added_later():
+    ## the conditional introduces `c`, which a later `add` uses again: the result is the
+    ## same as when building the program at once
+    weights = {"a": 0.3, "b": 0.6, "c": 0.2}
+    incremental = Solver()
+    incremental.add("a")
+    incremental.add("Or(a, b)")
+    incremental.add_conditional("Implies(b, c)")
+    incremental.add("Or(Not(b), c)")
+    incremental.add_weights(weights)
+    at_once = Solver()
+    at_once.add(["a", "Or(a, b)", "Or(Not(b), c)"])
+    at_once.add_conditional("Implies(b, c)")
+    at_once.add_weights(weights)
+    assert float(incremental.query(mode="Prob").inference) == pytest.approx(
+        float(at_once.query(mode="Prob").inference), abs=1e-6
+    )
+
+def test_mapper_copies_var_list():
+    from symprog.solvers.factory import BuildMapper
+    names = ["a", "b"]
+    m = BuildMapper(solver="sdd", var_list=names)
+    m.add_symbol("c")
+    assert names == ["a", "b"]
+    assert m.var_list == ["a", "b", "c"]
+    with pytest.raises(ValueError):
+        m.add_symbol("c")
+
 def test_sdd_models_include_irrelevant_variables():
     s = build(formulas=["c", "Not(e)", "Or(Or(Not(e), c), Not(f))"], weights=None)
     models = _sorted_models(s.models())
