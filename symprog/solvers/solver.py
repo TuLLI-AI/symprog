@@ -1219,8 +1219,8 @@ class Solver(Generic[T, I, O]):
         **kwargs
     ):
         """Tensorization with KLay (see `tensorize`), for the modes in `KLAY_MODES` 
-        (`Prob`, `LogProb`, `Viterbi`, `LogViterbi`, `Fuzzy`), without evidence, queries 
-        or conditionals."""
+        (`Prob`, `LogProb`, `Viterbi`, `LogViterbi`, `Fuzzy`), without evidence, queries,
+        conditionals or categorical variables."""
         if mode not in KLAY_MODES:
             raise NotImplementedError(
                 f"The klay backend supports the modes {', '.join(KLAY_MODES)} (got '{mode}')."
@@ -1231,6 +1231,13 @@ class Solver(Generic[T, I, O]):
             raise NotImplementedError("The klay backend requires the 'sdd' solver.")
         if conditional is not None or self._conditional is not None:
             raise NotImplementedError("The klay backend does not support conditional formulas.")
+        if self._categoricals:
+            ## the KLay module weighs negative literals by 1 - p, while categorical variables
+            ## weigh them by 1 (see `Semiring.assignment`), which would give wrong results
+            raise NotImplementedError(
+                "The klay backend does not support categorical variables; use the 'fx' "
+                "backend instead."
+            )
 
         self._set_formulas(formula)
         if self._formula_obj is None:

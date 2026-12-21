@@ -336,6 +336,21 @@ def test_klay_unsupported_options(options):
     assert s.query().inference.item() == pytest.approx(0.25984, abs=1e-5)
 
 @klay_only
+def test_klay_rejects_categoricals():
+    ## a one-hot group of categorical variables: KLay would weigh their negative literals
+    ## by 1 - p instead of 1 (and give 0.449 instead of 0.94 here)
+    weights = {"x1": 0.2, "x2": 0.5, "x3": 0.3, "y": 0.7}
+    s = Solver.from_kwargs(var_list=list(weights), var_weights=weights, categoricals={"x1", "x2", "x3"})
+    s.add(["Or(Or(x1, x2), x3)", "Not(And(x1, x2))", "Not(And(x1, x3))", "Not(And(x2, x3))", "Implies(x1, y)"])
+    with pytest.raises(NotImplementedError, match="categorical"):
+        s.tensorize(backend="klay")
+    ## the fx backend supports them, and agrees with inference
+    module = s.tensorize(backend="fx")
+    out = module(**{name: torch.tensor([weights[name]]) for name in module.input_symbols})
+    assert float(out.reshape(-1)[0]) == pytest.approx(float(s.query().inference), abs=1e-6)
+    assert float(s.query().inference) == pytest.approx(0.94, abs=1e-6)
+
+@klay_only
 def test_klay_unsupported_solvers_and_conditionals():
     formulas, weights = CASES["implies"]
     s = Solver(_stype="bdd")
