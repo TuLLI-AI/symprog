@@ -153,10 +153,41 @@ class SymbolicFxModule(nn.Module):
         self.gm = gm_packed
         self.sig = sig
         self.keep_last_dim = keep_last_dim
+        ## set by `compile`: maps packed inputs x[..., D] to the outputs
+        self._compiled: Callable[[torch.Tensor], Any] | None = None
 
-    def compile(self, **kwargs):
-        self.gm = torch.compile(self.gm, **kwargs)
+    def compile(self, batch_last: bool | None = None, **kwargs):
+        """Compiles the module in place with `torch.compile` (`kwargs` are passed on),
+        and returns it. The calling conventions do not change.
+
+        Arguments:
+            batch_last: Whether the compiled graph reads its inputs as `[D, ...]`, i.e.,
+                each input symbol as one contiguous row, after a transposing copy of
+                `x[..., D]` on each call. Defaults to True for FX graphs, and False
+                otherwise (e.g., KLay modules).
+
+                Inductor compiles a tensorized expression into straight-line loops over
+                the batch. With the packed `[..., D]` layout each input is a strided
+                load, so inductor does not vectorize the loops and leaves it to the C++
+                compiler, which stops doing so for large expressions (a ~3x slow-down
+                per op beyond ~1k ops on CPU). With contiguous rows inductor emits SIMD
+                code itself. The copy costs D x batch elements per call.
+        """
+        if batch_last is None:
+            batch_last = isinstance(self.gm, fx.GraphModule)
+        gm = self.gm
+        if batch_last:
+            ## the graph sees [..., D] again as a view of [D, ...], where
+            ## select(x, -1, i) is the contiguous row xt[i]
+            compiled = torch.compile(lambda xt: gm(xt.movedim(0, -1)), **kwargs)
+            self._compiled = lambda x: compiled(x.movedim(-1, 0).contiguous())
+        else:
+            compiled = torch.compile(gm, **kwargs)
+            self._compiled = lambda x: compiled(x)
         return self
+
+    def _run(self, x: torch.Tensor) -> Any:
+        return self.gm(x) if self._compiled is None else self._compiled(x)
 
     @property
     def input_symbols(self) -> list[str]:
@@ -206,18 +237,18 @@ class SymbolicFxModule(nn.Module):
         # Case 1: mod(x) with a single tensor argument and no kwargs
         if len(args) == 1 and not kwargs and isinstance(args[0], torch.Tensor):
             x = args[0]
-            return self.gm(x)
+            return self._run(x)
 
         # Case 2: kwargs style
         if kwargs:
             if args:
                 raise TypeError("Use either positional args OR keyword args OR a single packed tensor, not a mix.")
             x = self._pack_from_kwargs(kwargs)
-            return self.gm(x)
+            return self._run(x)
 
         # Case 3: positional style (a, b, c, ...)
         x = self._pack_from_positional(args)
-        return self.gm(x)
+        return self._run(x)
     
 def symbolic_to_fx(
     expressions: sympy.Expr | Sequence[sympy.Expr],
