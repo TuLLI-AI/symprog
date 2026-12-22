@@ -177,6 +177,71 @@ def test_batch_shapes(backend):
     out = module(a=a, b=torch.tensor(0.64), c=torch.tensor(0.34))
     assert_close(out, torch.tensor([reference("Prob", formulas, {"a": v, "b": 0.64, "c": 0.34}) for v in a.tolist()], dtype=torch.float64))
 
+## compilation (`SymbolicFxModule.compile`); backends that need no C++ toolchain
+
+COMPILE_BACKENDS = ["eager", "aot_eager"]
+
+@pytest.mark.parametrize("backend", COMPILE_BACKENDS)
+@pytest.mark.parametrize("batch_last", [None, True, False])
+@pytest.mark.parametrize("mode", MODES)
+def test_fx_compile_matches_eager(mode, batch_last, backend):
+    formulas, weights = CASES["xor_chain"]
+    names = sorted(weights)
+    s = build(formulas, weights)
+    eager = s.tensorize(mode=mode)
+    compiled = s.tensorize(mode=mode)
+    torch._dynamo.reset()
+    assert compiled.compile(batch_last=batch_last, backend=backend) is compiled
+    assert isinstance(compiled.gm, torch.fx.GraphModule)
+    for shape in [(), (4,), (2, 3)]:
+        x = random_weights(names, shape=shape)
+        target = eager(x)
+        for out in (compiled(x), compiled(*x.unbind(-1)), evaluate(compiled, x, names)):
+            assert out.shape == target.shape
+            assert torch.allclose(out, target, equal_nan=True), (out, target)
+
+@pytest.mark.parametrize("keep_last_dim", [False, True])
+def test_fx_compile_batch_last_layouts(keep_last_dim):
+    """Batch-last compilation with several outputs and with a kept last dimension."""
+    import sympy
+    from symprog.solvers.tensorization import symbolic_to_fx
+    a, b, c = sympy.symbols("a b c")
+    exprs = [a * b + (1 - a) * c, a * (1 - b) * c]
+    eager = symbolic_to_fx(exprs, keep_last_dim=keep_last_dim)
+    compiled = symbolic_to_fx(exprs, keep_last_dim=keep_last_dim)
+    torch._dynamo.reset()
+    compiled.compile(batch_last=True, backend="aot_eager")
+    for shape in [(), (5,), (2, 3)]:
+        x = random_weights(["a", "b", "c"], shape=shape)
+        target = eager(x)
+        assert compiled(x).shape == target.shape
+        assert torch.allclose(compiled(x), target)
+
+def test_fx_compile_gradients():
+    formulas, weights = CASES["implies"]
+    names = sorted(weights)
+    s = build(formulas, weights)
+    eager = s.tensorize()
+    compiled = s.tensorize()
+    torch._dynamo.reset()
+    compiled.compile(backend="aot_eager")
+    x = random_weights(names, shape=(4,)).requires_grad_()
+    (g_eager,) = torch.autograd.grad(eager(x).sum(), x)
+    (g_compiled,) = torch.autograd.grad(compiled(x).sum(), x)
+    assert torch.allclose(g_eager, g_compiled)
+
+@pytest.mark.skipif(not HAS_KLAY, reason="klay is not installed")
+def test_klay_compile_keeps_the_packed_layout():
+    formulas, weights = CASES["implies"]
+    names = sorted(weights)
+    s = build(formulas, weights)
+    eager = s.tensorize(backend="klay")
+    compiled = s.tensorize(backend="klay")
+    torch._dynamo.reset()
+    compiled.compile(backend="eager")  ## batch_last defaults to False for KLay modules
+    x = random_weights(names, shape=(2, 3))
+    assert torch.allclose(compiled(x), eager(x))
+
 def test_fx_inputs_are_the_expression_variables():
     """Variables that do not affect the result (here `f`) are not inputs of `fx` modules."""
     formulas, weights = CASES["irrelevant_var"]
